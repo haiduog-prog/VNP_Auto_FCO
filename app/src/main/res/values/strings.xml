@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FCO Auto Đập Thẻ</string>
+    <string name="accessibility_service_desc">Hỗ trợ tự động nhận diện cấp thẻ (+1 đến +8), tự nạp phôi và dừng khi đạt cấp mục tiêu trong FC Online M.</string>
+</resources>
