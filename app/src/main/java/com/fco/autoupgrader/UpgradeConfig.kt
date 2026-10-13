@@ -51,28 +51,29 @@ class UpgradeConfig(private val context: Context) {
         get() = prefs.getBoolean("require_full_gauge", true)
         set(value) = prefs.edit().putBoolean("require_full_gauge", value).apply()
 
-    // Chế độ OVR phôi mục tiêu (Mặc định 0: 5 con = 5 vạch - mỗi con 1 vạch exp OVR bằng thẻ chính)
+    // Chế độ OVR phôi mục tiêu (Mặc định 0: Lọc theo OVR - mỗi con 1 vạch exp OVR bằng thẻ chính)
     var fodderOvrPresetIndex: Int
         get() = prefs.getInt("fodder_ovr_preset_idx", STRATEGY_5_BARS_EXACT).coerceIn(0, 8)
         set(value) = prefs.edit().putInt("fodder_ovr_preset_idx", value.coerceIn(0, 8)).apply()
 
     fun getFodderOvrPresetLabel(): String {
         return when (fodderOvrPresetIndex) {
-            STRATEGY_5_BARS_EXACT -> "🎯 5 con 5 vạch (OVR = Thẻ)"
-            STRATEGY_5_BARS_BALANCED -> "⚖️ 5 con 5 vạch (OVR ±1)"
-            STRATEGY_HIGH_3_BARS -> "🔥 3 con full (+2..+4)"
+            STRATEGY_5_BARS_EXACT -> "🎯 Lọc theo OVR (OVR = Thẻ)"
+            STRATEGY_5_BARS_BALANCED -> "⚖️ Lọc theo OVR (OVR ±1)"
+            STRATEGY_HIGH_3_BARS -> "🔥 OVR cao (+2..+4)"
             STRATEGY_FIXED_113_115 -> "🛡️ OVR 113~115"
             STRATEGY_FIXED_110_112 -> "🛡️ OVR 110~112"
             STRATEGY_FIXED_106_108 -> "🛡️ OVR 106~108"
-            STRATEGY_SUPER_PLUS_8 -> "💎 1 con full (+8)"
+            STRATEGY_SUPER_PLUS_8 -> "💎 OVR cao (+8)"
             STRATEGY_DELTA_PM2 -> "🛡️ OVR ±2"
             STRATEGY_DELTA_PM5 -> "🛡️ OVR ±5"
-            else -> "🎯 5 con 5 vạch"
+            else -> "🎯 Lọc theo OVR"
         }
     }
 
     fun getMinMaxOvrForTarget(targetCardOvr: Int): Pair<Int, Int> {
-        val baseOvr = if (targetCardOvr >= 50) targetCardOvr else 107
+        if (targetCardOvr < 50) return 0 to 0 // Chưa đọc OVR: không tự gán giá trị để chọn/mua phôi.
+        val baseOvr = targetCardOvr
         return when (fodderOvrPresetIndex) {
             STRATEGY_5_BARS_EXACT -> Pair(baseOvr, baseOvr)
             STRATEGY_5_BARS_BALANCED -> Pair((baseOvr - 1).coerceAtLeast(40), baseOvr + 1)
@@ -198,7 +199,7 @@ class UpgradeConfig(private val context: Context) {
     }
 
     fun getSavedTemplateLevels(): List<Int> {
-        return (1..10).filter { File(templateDir, "level_$it.png").exists() }
+        return (1..12).filter { File(templateDir, "level_$it.png").exists() }
     }
 
     fun clearAllTemplates() {
@@ -215,24 +216,24 @@ class UpgradeConfig(private val context: Context) {
         const val AUTO_BUY_WHEN_SHORT = 1
         const val AUTO_BUY_ALWAYS = 2
 
-        const val STRATEGY_5_BARS_EXACT = 0    // "🎯 5 con 5 vạch (OVR = Thẻ chính)"
-        const val STRATEGY_5_BARS_BALANCED = 1 // "⚖️ 5 con 5 vạch (OVR ±1)"
-        const val STRATEGY_HIGH_3_BARS = 2    // "🔥 3 con full (OVR +2..+4)"
+        const val STRATEGY_5_BARS_EXACT = 0    // "🎯 Lọc theo OVR (OVR = Thẻ chính)"
+        const val STRATEGY_5_BARS_BALANCED = 1 // "⚖️ Lọc theo OVR (OVR ±1)"
+        const val STRATEGY_HIGH_3_BARS = 2    // "🔥 OVR cao (OVR +2..+4)"
         const val STRATEGY_FIXED_113_115 = 3  // "🛡️ OVR 113~115"
         const val STRATEGY_FIXED_110_112 = 4  // "🛡️ OVR 110~112"
         const val STRATEGY_FIXED_106_108 = 5  // "🛡️ OVR 106~108"
-        const val STRATEGY_SUPER_PLUS_8 = 6   // "💎 1 con full (+8)"
+        const val STRATEGY_SUPER_PLUS_8 = 6   // "💎 OVR cao (+8)"
         const val STRATEGY_DELTA_PM2 = 7      // "🛡️ OVR ±2"
         const val STRATEGY_DELTA_PM5 = 8      // "🛡️ OVR ±5"
 
         val FODDER_STRATEGIES = listOf(
-            STRATEGY_5_BARS_EXACT to "🎯 5 con = 5 vạch (OVR = Thẻ)",
-            STRATEGY_5_BARS_BALANCED to "⚖️ 5 con = 5 vạch (OVR ±1)",
-            STRATEGY_HIGH_3_BARS to "🔥 3 con full (OVR +2..+4)",
+            STRATEGY_5_BARS_EXACT to "🎯 Lọc theo OVR (OVR = Thẻ)",
+            STRATEGY_5_BARS_BALANCED to "⚖️ Lọc theo OVR (OVR ±1)",
+            STRATEGY_HIGH_3_BARS to "🔥 OVR cao (OVR +2..+4)",
             STRATEGY_FIXED_113_115 to "🛡️ Cố định OVR 113~115",
             STRATEGY_FIXED_110_112 to "🛡️ Cố định OVR 110~112",
             STRATEGY_FIXED_106_108 to "🛡️ Cố định OVR 106~108",
-            STRATEGY_SUPER_PLUS_8 to "💎 1 con full (+8)",
+            STRATEGY_SUPER_PLUS_8 to "💎 OVR cao (+8)",
             STRATEGY_DELTA_PM2 to "🛡️ OVR ±2",
             STRATEGY_DELTA_PM5 to "🛡️ OVR ±5"
         )

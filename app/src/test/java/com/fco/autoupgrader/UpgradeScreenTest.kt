@@ -1,0 +1,25 @@
+package com.fco.autoupgrader
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class UpgradeScreenTest {
+    @Test fun ownedHeadingMayHaveJoinedOcrWords() {
+        assertEquals(UpgradeScreen.OWNED_FODDER, UpgradeScreen.fromText("Chọn cầu thủlàm nguyên liệu nâng cấp OVR Thẻ Giá Khóa Xác nhận"))
+    }
+    @Test fun resultWithDeltasIsNotUpgradePreview() {
+        assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Thành công Cấp thẻ 5 +1 OVR 112 +2 Chạm để thoát"))
+        assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Thất bại Cấp thẻ 1 Chạm để thoát"))
+    }
+    @Test fun dialogsTakePriorityOverBackgroundLabels() {
+        assertEquals(UpgradeScreen.BUY_UNAVAILABLE, UpgradeScreen.fromText("Mua thất bại Không có cầu thủ nào đáp ứng điều kiện hiện tại Giá tối đa mỗi mục Số lượng Xác nhận"))
+        assertEquals(UpgradeScreen.BUY_CONFIRM, UpgradeScreen.fromText("XÁC NHẬN MUA SỐ LƯỢNG LỚN Giá tối đa mỗi mục Số lượng"))
+        assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("KẾT QUẢ MUA SỐ LƯỢNG LỚN Xác nhận"))
+        assertEquals(UpgradeScreen.UPGRADE_CONFIRM, UpgradeScreen.fromText("Xác nhận nâng cấp Cấp thẻ OVR Tăng tỉ lệ nâng cấp"))
+    }
+    @Test fun unsupportedScreensStayUnknown() {
+        assertEquals(UpgradeScreen.UNKNOWN, UpgradeScreen.fromText("Mất kết nối máy chủ Xác nhận"))
+        assertEquals(UpgradeScreen.UNKNOWN, UpgradeScreen.fromText("Lỗi máy chủ Xác nhận Cấp thẻ OVR Tăng tỉ lệ nâng cấp"))
+        assertEquals(UpgradeScreen.UNKNOWN, UpgradeScreen.fromText(""))
+    }
+}

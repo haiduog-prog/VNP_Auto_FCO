@@ -60,7 +60,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         }
 
         // 1. Ưu tiên 1: So khớp ảnh mẫu phần chữ số bên trong (Inner-Digit ZNCC), chỉ xét các mẫu cùng bậc màu huy hiệu
-        val savedLevels = config.getSavedTemplateLevels().filter { tierRange == null || it in tierRange }
+        val savedLevels = config.getSavedTemplateLevels().filter { tierRange == null || it in tierRange || it >= 11 }
         if (savedLevels.isNotEmpty()) {
             var bestLevel: Int? = null
             var bestScore = -1f
@@ -94,22 +94,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         }
 
         // 3. Nếu huy hiệu đã sang bậc Bạc (+5..+7) hoặc Vàng (+8..+10) mà chưa có mẫu riêng và OCR bị nhiễu
-        if (tierRange == 5..7) {
-            return DetectionResult(
-                level = 5,
-                confidence = 0.86f,
-                method = "Huy hiệu Bạc (+5↑)",
-                croppedBitmap = roiBitmap
-            )
-        }
-        if (tierRange == 8..10) {
-            return DetectionResult(
-                level = 8,
-                confidence = 0.86f,
-                method = "Huy hiệu Vàng (+8↑)",
-                croppedBitmap = roiBitmap
-            )
-        }
+        // Màu bạc/vàng chỉ xác định một nhóm cấp; không được dùng để quyết định đập tiếp.
 
         return DetectionResult(
             level = null,
@@ -328,8 +313,8 @@ class CardLevelDetector(private val config: UpgradeConfig) {
             .replace("L", "1")
             .replace("|", "1")
             .replace("S", "5")
-        val regex = Regex("""\+?([1-9]|10)""")
+        val regex = Regex("""(?<!\d)\+?(1[0-2]|[1-9])(?!\d)""")
         val match = regex.find(stripped) ?: return null
-        return match.groupValues[1].toIntOrNull()?.coerceIn(1, 10)
+        return match.groupValues[1].toIntOrNull()?.coerceIn(1, 12)
     }
 }

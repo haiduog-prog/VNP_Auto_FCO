@@ -41,4 +41,5 @@ Thumbs.db
 # Temporary test screenshots and dumps
 /*.png
 !app/src/main/assets/*.png
+!app/src/androidTest/assets/*.png
 window_dump.xml

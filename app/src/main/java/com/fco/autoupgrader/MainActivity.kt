@@ -40,7 +40,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshServiceState() {
         val active = isAccessibilityServiceEnabled()
         if (active) {
-            tvServiceStatus.text = "🟢 TRẠNG THÁI: ĐANG HOẠT ĐỘNG (BẢO VỆ BP & OVR)\nMenu nổi sẵn sàng! Tự động chọn 5 phôi chuẩn 5 vạch (1 con = 1 vạch exp)."
+            tvServiceStatus.text = "🟢 TRẠNG THÁI: ĐANG HOẠT ĐỘNG (BẢO VỆ BP & OVR)\nMenu nổi sẵn sàng! Thêm từng phôi và kiểm tra thanh sau mỗi lần."
             tvServiceStatus.setTextColor(Color.parseColor("#3FB950"))
         } else {
             tvServiceStatus.text = "🔴 TRẠNG THÁI: CHƯA BẬT QUYỀN TRỢ NĂNG\nBấm nút bên dưới -> Tìm 'FCO Auto Đập Thẻ (Trợ năng)' -> Gạt Bật."
@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Chuẩn 5 con = 5 vạch exp (100% full xanh lá) | Tích chọn nhanh, không cần kéo thanh trượt"
+            text = "Thêm phôi đến khi đủ thanh | Thanh đầy không bảo đảm nâng cấp thành công"
             textSize = 13f
             setTextColor(Color.parseColor("#8B949E"))
             setPadding(0, 6, 0, 24)
@@ -166,9 +166,9 @@ class MainActivity : AppCompatActivity() {
         statusCard.addView(btnToggleOverlay)
         container.addView(statusCard)
 
-        // CARD 1: CHIẾN THUẬT PHÔI OVR (Mỗi con 1 vạch exp / 5 con 5 vạch / Dải OVR)
+        // CARD 1: CHIẾN THUẬT PHÔI OVR (Mỗi con 1 vạch exp / Lọc theo OVR / Dải OVR)
         val strategyCard = makeCardLayout()
-        strategyCard.addView(makeSectionTitle("🎯 Chiến Thuật Chọn Phôi (Mỗi con 1 vạch exp)"))
+        strategyCard.addView(makeSectionTitle("🎯 Chiến Thuật Chọn Phôi "))
         val tvStrategyDesc = TextView(this).apply {
             text = "Chọn chiến thuật để tool tự động lọc OVR trong kho hoặc mua số lượng lớn:"
             textSize = 13f
@@ -272,7 +272,7 @@ class MainActivity : AppCompatActivity() {
 
         // 4. Bắt buộc Full 5 vạch xanh lá
         val cbFullGauge = CheckBox(this).apply {
-            text = "🟢 Bắt buộc đạt Full 5 vạch xanh lá (100%) mới bấm Nâng Cấp"
+            text = "🟢 Bắt buộc đạt Full 5 vạch xanh lá  mới bấm Nâng Cấp"
             textSize = 13.5f
             setTextColor(Color.parseColor("#3FB950"))
             isChecked = config.requireFullGauge

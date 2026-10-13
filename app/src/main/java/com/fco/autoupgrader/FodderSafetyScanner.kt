@@ -1,6 +1,10 @@
 package com.fco.autoupgrader
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
@@ -30,9 +34,93 @@ data class FodderScanReport(
     val alreadyTickedCount: Int = 0
 )
 
-class FodderSafetyScanner {
+class FodderSafetyScanner(context: Context) {
+    private val diamondTemplate = context.assets.open("bulk_diamond.png").use { BitmapFactory.decodeStream(it)!! }
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+    suspend fun detectScreen(bitmap: Bitmap): UpgradeScreen {
+        val text = runOcr(ensureSoftware(bitmap))?.text.orEmpty()
+        val screen = UpgradeScreen.fromText(text)
+        if (screen == UpgradeScreen.UNKNOWN) android.util.Log.i("FCO_SCREEN", text)
+        return screen
+    }
+
+    private suspend fun readRegion(bitmap: Bitmap, left: Float, top: Float, right: Float, bottom: Float): String {
+        val soft = ensureSoftware(bitmap)
+        val x = (left * soft.width).roundToInt()
+        val y = (top * soft.height).roundToInt()
+        val crop = Bitmap.createBitmap(soft, x, y,
+            ((right - left) * soft.width).roundToInt(), ((bottom - top) * soft.height).roundToInt())
+        // ML Kit dễ bỏ qua một chữ số đơn lẻ (đặc biệt số lượng 1).
+        val enlarged = Bitmap.createScaledBitmap(crop, crop.width * 3, crop.height * 3, true)
+        val padded = Bitmap.createBitmap(enlarged.width + 200, enlarged.height + 60, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(padded)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawText("LV", 15f, padded.height * 0.65f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 72f
+        })
+        canvas.drawBitmap(enlarged, 160f, 30f, null)
+        return runOcr(padded)?.text.orEmpty().replace("LV", "").replace("I", "1").replace("l", "1")
+    }
+
+    // Trên thẻ bên trái luôn là OVR hiện tại, kể cả khi phần bên phải xem trước OVR mới.
+    suspend fun detectCurrentCardOvr(bitmap: Bitmap): Int? =
+        Regex("""\b([5-9]\d|1\d\d)\b""").find(
+            readRegion(bitmap, 0.080f, 0.224f, 0.170f, 0.250f))?.value?.toIntOrNull()
+
+    suspend fun scanBulkBuyQuantity(bitmap: Bitmap): Int? =
+        Regex("""\b([1-5])\b""").find(
+            readRegion(bitmap, 0.680f, 0.741f, 0.830f, 0.782f))?.value?.toIntOrNull()
+
+    suspend fun scanBulkBuyLevels(bitmap: Bitmap): Pair<Int, Int>? {
+        val min = Regex("""\b(10|[1-9])\b""").find(readRegion(bitmap, 0.57f, 0.45f, 0.67f, 0.49f))?.value?.toIntOrNull()
+        val max = Regex("""\b(10|[1-9])\b""").find(readRegion(bitmap, 0.80f, 0.45f, 0.90f, 0.49f))?.value?.toIntOrNull()
+        return if (min != null && max != null) min to max else null
+    }
+
+    private fun isDiamondAt(bitmap: Bitmap, centerX: Float, centerY: Float): Boolean {
+        val soft = ensureSoftware(bitmap)
+        val crop = Bitmap.createBitmap(soft, ((centerX - .035f) * soft.width).roundToInt(),
+            ((centerY - .011f) * soft.height).roundToInt(), (.070f * soft.width).roundToInt(), (.022f * soft.height).roundToInt())
+        val sample = Bitmap.createScaledBitmap(crop, 32, 20, true)
+        val template = Bitmap.createScaledBitmap(diamondTemplate, 32, 20, true)
+        var error = 0L
+        for (y in 0 until 20) for (x in 0 until 32) {
+            val a = sample.getPixel(x, y)
+            val b = template.getPixel(x, y)
+            error += abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
+        }
+        return error.toFloat() / (32 * 20 * 3 * 255) < .13f
+    }
+
+    suspend fun isBulkBuyOneToDiamond(bitmap: Bitmap): Boolean =
+        Regex("""\b1\b""").containsMatchIn(readRegion(bitmap, .57f, .45f, .67f, .49f)) &&
+            isDiamondAt(bitmap, .840f, .476f)
+
+    fun findDiamondChoice(bitmap: Bitmap): PointF? =
+        if (isDiamondAt(bitmap, .288f, .720f)) PointF(bitmap.width * .288f, bitmap.height * .720f) else null
+
+    suspend fun findLevelOneChoice(bitmap: Bitmap): PointF? {
+        // Chữ số đơn lẻ trong lưới thường bị OCR toàn màn bỏ qua.
+        // Xác minh cả hai ô đầu để không nhầm với bộ lọc OVR bên dưới.
+        val first = readRegion(bitmap, 0.245f, 0.515f, 0.335f, 0.551f).trim()
+        val second = readRegion(bitmap, 0.498f, 0.515f, 0.578f, 0.551f).trim()
+        if (first == "1" && second == "2") return PointF(bitmap.width * 0.29f, bitmap.height * 0.532f)
+        val text = runOcr(ensureSoftware(bitmap)) ?: return null
+        for (block in text.textBlocks) for (line in block.lines) for (element in line.elements) {
+            val box = element.boundingBox ?: continue
+            val x = box.centerX().toFloat() / bitmap.width
+            val y = box.centerY().toFloat() / bitmap.height
+            if (element.text.trim() == "1" && x in 0.16f..0.36f && y in 0.50f..0.57f) {
+                return PointF(box.centerX().toFloat(), box.centerY().toFloat())
+            }
+        }
+        return null
+    }
+
+    suspend fun readScreenText(bitmap: Bitmap): String = runOcr(ensureSoftware(bitmap))?.text.orEmpty()
 
     /**
      * Đọc chỉ số OVR của cầu thủ đang được nâng cấp trên màn hình chính (nằm ngay dưới dòng Cấp thẻ).
@@ -163,6 +251,7 @@ class FodderSafetyScanner {
             val ovrVal = rowOvr ?: continue
             seenOvrs.add(ovrVal)
             val bpVal = rowPriceBp ?: continue
+            android.util.Log.d("FCO_FODDER", "ovr=$ovrVal bp=$bpVal y=$rowY grey=${isRowBadgeLevel1Grey(soft, screenW, rowY)} unlocked=${isRowUnlockedAndUnticked(soft, screenW, rowY)}")
 
             // Kiểm tra 1: Loại bỏ thẻ Giá = 0 (thẻ giới hạn/sự kiện không giao dịch được)
             if (bpVal <= 0L) {
@@ -350,7 +439,7 @@ class FodderSafetyScanner {
     }
 
     /**
-     * Kiểm tra xem thanh "Tăng tỉ lệ nâng cấp" có đạt FULL 5 VẠCH MÀU XANH LÁ (100% tỉ lệ) hay không.
+     * Kiểm tra thanh đã đầy 5 vạch xanh. Không phải xác suất nâng cấp thành công 100%.
      * Cả 5 vạch (đặc biệt vạch thứ 5 tại x = 0.85..0.88, y = 0.585) đều biến thành màu xanh lá neon sáng.
      */
     fun isUpgradeGaugeFullGreen(fullScreenBitmap: Bitmap): Boolean {
@@ -358,8 +447,7 @@ class FodderSafetyScanner {
         val w = soft.width
         val h = soft.height
         val yCandidates = intArrayOf(
-            (0.585f * h).roundToInt().coerceIn(0, h - 1),
-            (0.203f * h).roundToInt().coerceIn(0, h - 1)
+            ((if (isFodderSheetOpen(soft)) 0.203f else 0.585f) * h).roundToInt().coerceIn(0, h - 1)
         )
         val samplePoints = floatArrayOf(0.18f, 0.34f, 0.50f, 0.66f, 0.85f, 0.88f)
 
@@ -389,8 +477,7 @@ class FodderSafetyScanner {
         val w = soft.width
         val h = soft.height
         val yCandidates = intArrayOf(
-            (0.585f * h).roundToInt().coerceIn(0, h - 1),
-            (0.203f * h).roundToInt().coerceIn(0, h - 1)
+            ((if (isFodderSheetOpen(soft)) 0.203f else 0.585f) * h).roundToInt().coerceIn(0, h - 1)
         )
         val barCenters = floatArrayOf(0.18f, 0.34f, 0.50f, 0.66f, 0.85f)
         var maxCount = 0
