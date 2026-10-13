@@ -35,6 +35,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -87,6 +88,8 @@ class AutoUpgradeService : AccessibilityService() {
                 "stop" -> stopAutoUpgrade("⏹ Đã dừng theo lệnh")
                 "test_read" -> testSingleDetection()
                 "test_buy" -> testSingleAutoBuy()
+                "hide", "close" -> hideOverlay()
+                "show" -> showOverlay()
             }
         }
     }
@@ -244,8 +247,39 @@ class AutoUpgradeService : AccessibilityService() {
             }
         }
 
+        val btnExit = Button(this).apply {
+            text = "✕"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F85149"))
+            includeFontPadding = false
+            setPadding(dp(7), dp(1), dp(7), dp(1))
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(24)
+            ).apply {
+                marginStart = dp(5)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.parseColor("#21262D"))
+                setStroke(dp(1), Color.parseColor("#DA3633"))
+            }
+            setOnClickListener {
+                hideOverlay()
+                Toast.makeText(
+                    this@AutoUpgradeService,
+                    "Đã tắt Menu Nổi. Mở ứng dụng FCO Auto Đập Thẻ để bật lại!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
         headerRow.addView(dragTitle)
         headerRow.addView(btnCollapse)
+        headerRow.addView(btnExit)
         panel.addView(headerRow)
 
         attachDragListener(headerRow, params, rootWrapper, onTap = null)
@@ -255,6 +289,15 @@ class AutoUpgradeService : AccessibilityService() {
             rootWrapper,
             onTap = { setPanelCollapsed(false, params, rootWrapper, panelWidth) }
         )
+        bubble.setOnLongClickListener {
+            hideOverlay()
+            Toast.makeText(
+                this@AutoUpgradeService,
+                "Đã tắt Menu Nổi. Mở app FCO để bật lại!",
+                Toast.LENGTH_SHORT
+            ).show()
+            true
+        }
 
         // Khung hiển thị trạng thái & ảnh cắt cấp thẻ
         val statusCard = LinearLayout(this).apply {
@@ -1653,6 +1696,23 @@ class AutoUpgradeService : AccessibilityService() {
     private fun getScreenSize(): Pair<Int, Int> {
         val bounds = windowManager.currentWindowMetrics.bounds
         return Pair(bounds.width().coerceAtLeast(100), bounds.height().coerceAtLeast(100))
+    }
+
+    fun hideOverlay() {
+        stopAutoUpgrade("Đã tắt menu nổi")
+        floatingRoot?.visibility = View.GONE
+    }
+
+    fun showOverlay() {
+        if (floatingRoot == null) {
+            createFloatingControlPanel()
+        } else {
+            floatingRoot?.visibility = View.VISIBLE
+        }
+    }
+
+    fun isOverlayVisible(): Boolean {
+        return floatingRoot != null && floatingRoot?.visibility == View.VISIBLE
     }
 
     companion object {

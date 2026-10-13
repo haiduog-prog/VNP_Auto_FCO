@@ -39,6 +39,6 @@ captures/
 Thumbs.db
 
 # Temporary test screenshots and dumps
-test_*.png
-final_verify.png
+/*.png
+!app/src/main/assets/*.png
 window_dump.xml

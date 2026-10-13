@@ -23,6 +23,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var config: UpgradeConfig
     private lateinit var tvServiceStatus: TextView
     private lateinit var tvSavedTemplates: TextView
+    private var btnOverlayToggleRef: Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,6 +45,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvServiceStatus.text = "🔴 TRẠNG THÁI: CHƯA BẬT QUYỀN TRỢ NĂNG\nBấm nút bên dưới -> Tìm 'FCO Auto Đập Thẻ (Trợ năng)' -> Gạt Bật."
             tvServiceStatus.setTextColor(Color.parseColor("#F85149"))
+        }
+
+        btnOverlayToggleRef?.let { btn ->
+            val isVis = AutoUpgradeService.instance?.isOverlayVisible() == true
+            btn.text = if (isVis) "🔴 TẮT HẲN MENU NỔI (OVERLAY)" else "🟢 BẬT MENU NỔI (OVERLAY)"
+            (btn.background as? GradientDrawable)?.setColor(
+                Color.parseColor(if (isVis) "#DA3633" else "#1F6FEB")
+            )
         }
 
         val saved = config.getSavedTemplateLevels()
@@ -115,6 +124,46 @@ class MainActivity : AppCompatActivity() {
             }
         }
         statusCard.addView(btnOpenAcc)
+
+        val btnToggleOverlay = Button(this).apply {
+            val isVis = AutoUpgradeService.instance?.isOverlayVisible() == true
+            text = if (isVis) "🔴 TẮT HẲN MENU NỔI (OVERLAY)" else "🟢 BẬT MENU NỔI (OVERLAY)"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 20, 0, 20)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 20
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor(if (isVis) "#DA3633" else "#1F6FEB"))
+            }
+            setOnClickListener {
+                val service = AutoUpgradeService.instance
+                if (service != null) {
+                    if (service.isOverlayVisible()) {
+                        service.hideOverlay()
+                        text = "🟢 BẬT MENU NỔI (OVERLAY)"
+                        (background as? GradientDrawable)?.setColor(Color.parseColor("#1F6FEB"))
+                        Toast.makeText(this@MainActivity, "Đã tắt hẳn Menu Nổi", Toast.LENGTH_SHORT).show()
+                    } else {
+                        service.showOverlay()
+                        text = "🔴 TẮT HẲN MENU NỔI (OVERLAY)"
+                        (background as? GradientDrawable)?.setColor(Color.parseColor("#DA3633"))
+                        Toast.makeText(this@MainActivity, "Đã bật lại Menu Nổi trên màn hình", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Toast.makeText(this@MainActivity, "Cần bật Quyền Trợ Năng trước để chạy dịch vụ!", Toast.LENGTH_LONG).show()
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+            }
+        }
+        btnOverlayToggleRef = btnToggleOverlay
+        statusCard.addView(btnToggleOverlay)
         container.addView(statusCard)
 
         // CARD 1: CHIẾN THUẬT PHÔI OVR (Mỗi con 1 vạch exp / 5 con 5 vạch / Dải OVR)
