@@ -16,8 +16,10 @@ enum class UpgradeScreen {
                 ("muathatbai" in compact || "thatbai" in compact) && ("khongcocauthu" in compact || "dieukienhientai" in compact) -> BUY_UNAVAILABLE
                 "ket qua mua so luong lon" in text -> BUY_RESULT
                 "xac nhan mua so luong lon" in text -> BUY_CONFIRM
-                "cham de thoat" in text && "thanh cong" in text -> SUCCESS
+                "nangcapthatbai" in compact || ("thatbai" in compact && "mua" !in compact && "khongcocauthu" !in compact) -> FAILURE
                 "cham de thoat" in text && "that bai" in text -> FAILURE
+                "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "tangtile" !in compact) -> SUCCESS
+                "cham de thoat" in text && "thanh cong" in text -> SUCCESS
                 "xac nhan nang cap" in text -> UPGRADE_CONFIRM
                 "gia toi da moi muc" in text && "so luong" in text -> BULK_BUY
                 "choncauthulamnguyenlieu" in compact && "khoa" in text -> OWNED_FODDER

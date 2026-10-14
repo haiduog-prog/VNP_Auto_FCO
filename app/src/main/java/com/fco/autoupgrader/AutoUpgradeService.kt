@@ -187,10 +187,10 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     private suspend fun detectResultLevel(bitmap: Bitmap): DetectionResult = detector.detectCardLevel(
         bitmap,
         Rect(
-            (0.787f * bitmap.width).roundToInt(),
-            (0.599f * bitmap.height).roundToInt(),
-            (0.858f * bitmap.width).roundToInt(),
-            (0.625f * bitmap.height).roundToInt()
+            (0.760f * bitmap.width).roundToInt(),
+            (0.595f * bitmap.height).roundToInt(),
+            (0.920f * bitmap.width).roundToInt(),
+            (0.630f * bitmap.height).roundToInt()
         )
     )
 
@@ -426,20 +426,26 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     val (w, h) = getScreenSize()
                     val screen = fodderScanner.detectScreen(shot)
                     when (screen) {
-                        UpgradeScreen.SUCCESS, UpgradeScreen.FAILURE -> {
-                            val result = detectResultLevel(shot)
-                            if (result.level == null || result.confidence < 0.90f) {
-                                if (++unknownStreak >= 3) stopAutoUpgrade("Dừng: Chưa đọc chắc cấp thẻ kết quả.")
-                                delay(1000L)
-                                continue
-                            }
+                        UpgradeScreen.FAILURE -> {
                             unknownStreak = 0
-                            if (result.level >= config.targetLevel) {
+                            updateStatus("💥 Nâng cấp thất bại! Đang chạm để tiếp tục nâng lại...")
+                            if (!performHumanTap(PointF(w * 0.50f, h * 0.90f))) {
+                                stopAutoUpgrade("Dừng: Không đóng được kết quả.")
+                                break
+                            }
+                            delay(1200L)
+                            continue
+                        }
+                        UpgradeScreen.SUCCESS -> {
+                            unknownStreak = 0
+                            val result = detectResultLevel(shot)
+                            if (result.level != null && result.level >= config.targetLevel) {
                                 notifyGoalOrAlert(true)
                                 stopAutoUpgrade("🎉 Đã đạt +${result.level}. Giữ nguyên màn kết quả.")
                                 break
                             }
-                            if (!performHumanTap(PointF(w * 0.50f, h * 0.964f))) {
+                            updateStatus("✨ Nâng cấp thành công! Đang chạm để tiếp tục...")
+                            if (!performHumanTap(PointF(w * 0.50f, h * 0.90f))) {
                                 stopAutoUpgrade("Dừng: Không đóng được kết quả.")
                                 break
                             }
@@ -516,23 +522,72 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         stopAutoUpgrade("Dừng: Chạm nâng cấp thất bại.")
                         break
                     }
-                    delay(1200L)
-                    var nextScreen = UpgradeScreen.UNKNOWN
-                    for (poll in 1..8) {
-                        if (!isGameForeground()) break
-                        val next = takeScreenBitmapSafely()
-                        nextScreen = next?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
-                        if (nextScreen != UpgradeScreen.UNKNOWN) break
-                        delay(1000L)
-                    }
-                    if (nextScreen == UpgradeScreen.UPGRADE_CONFIRM) {
+                    delay(1000L)
+
+                    // Kiểm tra xem có popup "Xác nhận nâng cấp" không
+                    val confirmShot = takeScreenBitmapSafely()
+                    if (confirmShot != null && fodderScanner.detectScreen(confirmShot) == UpgradeScreen.UPGRADE_CONFIRM) {
                         if (!performHumanTap(config.getPopupConfirmPoint(w, h))) {
                             stopAutoUpgrade("Dừng: Chạm xác nhận thất bại.")
                             break
                         }
-                    } else if (nextScreen != UpgradeScreen.SUCCESS && nextScreen != UpgradeScreen.FAILURE) {
-                        stopAutoUpgrade("Dừng: Chưa xác minh được popup/hiệu ứng nâng cấp. Cần bổ sung ảnh trạng thái này.")
-                        break
+                        delay(1000L)
+                    }
+
+                    // Chờ hiệu ứng đập thẻ hoàn tất và hiện màn hình kết quả (SUCCESS hoặc FAILURE)
+                    var outcomeScreen = UpgradeScreen.UNKNOWN
+                    for (poll in 1..15) {
+                        if (!isGameForeground() || !isRunning) break
+                        val next = takeScreenBitmapSafely()
+                        val sc = next?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
+                        if (sc == UpgradeScreen.SUCCESS || sc == UpgradeScreen.FAILURE) {
+                            outcomeScreen = sc
+                            break
+                        }
+                        if (sc == UpgradeScreen.MAIN && poll >= 3) {
+                            outcomeScreen = UpgradeScreen.MAIN
+                            break
+                        }
+                        // Sau 2-3s nếu vẫn trong hiệu ứng, chạm nhẹ giữa màn hình để skip animation
+                        if (poll in 3..6 && sc == UpgradeScreen.UNKNOWN) {
+                            performHumanTap(PointF(w * 0.50f, h * 0.50f))
+                        }
+                        updateStatus("⏳ Chờ kết quả nâng cấp (${poll}s)...")
+                        delay(800L)
+                    }
+
+                    when (outcomeScreen) {
+                        UpgradeScreen.FAILURE -> {
+                            updateStatus("💥 Nâng cấp thất bại! Đang chạm để tiếp tục...")
+                            performHumanTap(PointF(w * 0.50f, h * 0.90f))
+                            delay(1200L)
+                        }
+                        UpgradeScreen.SUCCESS -> {
+                            val nextShot = takeScreenBitmapSafely()
+                            val resLvl = nextShot?.let { detectResultLevel(it).level } ?: (level.level + 1)
+                            if (resLvl >= config.targetLevel) {
+                                notifyGoalOrAlert(true)
+                                stopAutoUpgrade("🎉 Đã đạt +$resLvl! Giữ nguyên màn kết quả.")
+                                break
+                            }
+                            updateStatus("✨ Nâng cấp thành công lên +$resLvl! Đang tiếp tục...")
+                            performHumanTap(PointF(w * 0.50f, h * 0.90f))
+                            delay(1200L)
+                        }
+                        UpgradeScreen.MAIN -> {
+                            // Đã về lại màn hình chính rồi
+                        }
+                        else -> {
+                            // Thử chạm thoát xem có đang ở màn kết quả mà OCR bỏ sót không
+                            performHumanTap(PointF(w * 0.50f, h * 0.90f))
+                            delay(1000L)
+                            val fallbackShot = takeScreenBitmapSafely()
+                            val fallbackScreen = fallbackShot?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
+                            if (fallbackScreen != UpgradeScreen.MAIN) {
+                                stopAutoUpgrade("Dừng: Chưa xác minh được màn hình sau nâng cấp.")
+                                break
+                            }
+                        }
                     }
                     delay(config.postUpgradeWaitMs)
                 }

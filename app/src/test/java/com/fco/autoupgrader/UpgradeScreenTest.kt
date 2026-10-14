@@ -10,6 +10,8 @@ class UpgradeScreenTest {
     @Test fun resultWithDeltasIsNotUpgradePreview() {
         assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Thành công Cấp thẻ 5 +1 OVR 112 +2 Chạm để thoát"))
         assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Thất bại Cấp thẻ 1 Chạm để thoát"))
+        assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Nâng cấp thất bại! M. Reus Cấp thẻ 1 OVR 106"))
+        assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Nâng cấp thành công! M. Reus Cấp thẻ 4 OVR 110"))
     }
     @Test fun dialogsTakePriorityOverBackgroundLabels() {
         assertEquals(UpgradeScreen.BUY_UNAVAILABLE, UpgradeScreen.fromText("Mua thất bại Không có cầu thủ nào đáp ứng điều kiện hiện tại Giá tối đa mỗi mục Số lượng Xác nhận"))
