@@ -477,9 +477,9 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     val roi = config.getRoiPixelRect(w, h)
                     val level = detectCurrentCardLevelSmart(shot, w, h, roi)
                     val ovr = fodderScanner.detectCurrentCardOvr(shot)
-                    level.croppedBitmap?.let { controlOverlay.setPreviewBitmap(it) }
+                    android.util.Log.i("FCO_STATUS", "Đọc thẻ chính: level=${level.level} (conf=${level.confidence}), ovr=$ovr, method=${level.method}")
                     if (level.level == null || level.confidence < 0.90f || ovr == null) {
-                        if (++unknownStreak >= 3) stopAutoUpgrade("Dừng: Chưa đọc chắc cấp/OVR hiện tại.")
+                        if (++unknownStreak >= 3) stopAutoUpgrade("Dừng: Chưa đọc chắc cấp/OVR (cấp=${level.level ?: "?"}, OVR=${ovr ?: "?"}).")
                         delay(1000L)
                         continue
                     }

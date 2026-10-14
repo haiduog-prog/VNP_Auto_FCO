@@ -13,6 +13,10 @@ class UpgradeScreenTest {
         assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Nâng cấp thất bại! M. Reus Cấp thẻ 1 OVR 106"))
         assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Nâng cấp thành công! M. Reus Cấp thẻ 4 OVR 110"))
     }
+    @Test fun mainScreenWithSuccessProbabilityTextIsNotSuccess() {
+        val mainText = "Nâng cấp Bảo vệ cầu thủ Bảo vệ cấp độ nâng cấp Tăng tỉ lệ nâng cấp Cấp thẻ 1 OVR 106 Xác suất thành công sẽ tăng khi sử dụng cầu thủ có chỉ số cao hơn."
+        assertEquals(UpgradeScreen.MAIN, UpgradeScreen.fromText(mainText))
+    }
     @Test fun dialogsTakePriorityOverBackgroundLabels() {
         assertEquals(UpgradeScreen.BUY_UNAVAILABLE, UpgradeScreen.fromText("Mua thất bại Không có cầu thủ nào đáp ứng điều kiện hiện tại Giá tối đa mỗi mục Số lượng Xác nhận"))
         assertEquals(UpgradeScreen.BUY_CONFIRM, UpgradeScreen.fromText("XÁC NHẬN MUA SỐ LƯỢNG LỚN Giá tối đa mỗi mục Số lượng"))

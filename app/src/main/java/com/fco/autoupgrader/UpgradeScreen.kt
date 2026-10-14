@@ -18,13 +18,13 @@ enum class UpgradeScreen {
                 "xac nhan mua so luong lon" in text -> BUY_CONFIRM
                 "nangcapthatbai" in compact || ("thatbai" in compact && "mua" !in compact && "khongcocauthu" !in compact) -> FAILURE
                 "cham de thoat" in text && "that bai" in text -> FAILURE
-                "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "tangtile" !in compact) -> SUCCESS
+                "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "xacsuat" !in compact && "baove" !in compact && "tangti" !in compact && "tangty" !in compact) -> SUCCESS
                 "cham de thoat" in text && "thanh cong" in text -> SUCCESS
                 "xac nhan nang cap" in text -> UPGRADE_CONFIRM
                 "gia toi da moi muc" in text && "so luong" in text -> BULK_BUY
                 "choncauthulamnguyenlieu" in compact && "khoa" in text -> OWNED_FODDER
                 "xac nhan" in text -> UNKNOWN // Popup chưa có mẫu không được lẫn với nền phía sau.
-                "cap the" in text && "ovr" in text && "tang ti le nang cap" in text -> MAIN
+                ("cap the" in text || "chisoan" in compact || "daotaocauthu" in compact || "thulai" in compact) && "ovr" in text && ("tang ti le" in text || "tang ty le" in text || "tangtile" in compact || "tangtyle" in compact || "xac suat" in text || "xacsuat" in compact || "bao ve" in text || "baove" in compact) -> MAIN
                 else -> UNKNOWN
             }
         }
