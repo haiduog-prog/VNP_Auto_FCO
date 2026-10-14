@@ -70,9 +70,11 @@ class FodderSafetyScanner(context: Context) {
         Regex("""\b([5-9]\d|1\d\d)\b""").find(
             readRegion(bitmap, 0.080f, 0.224f, 0.170f, 0.250f))?.value?.toIntOrNull()
 
-    suspend fun scanBulkBuyQuantity(bitmap: Bitmap): Int? =
-        Regex("""\b([1-5])\b""").find(
-            readRegion(bitmap, 0.680f, 0.741f, 0.830f, 0.782f))?.value?.toIntOrNull()
+    suspend fun scanBulkBuyQuantity(bitmap: Bitmap): Int? {
+        val raw = readRegion(bitmap, 0.680f, 0.741f, 0.830f, 0.782f)
+        return Regex("""\b([1-5])\b""").find(raw)?.value?.toIntOrNull()
+            ?: Regex("""([1-5])""").find(raw)?.value?.toIntOrNull()
+    }
 
     suspend fun scanBulkBuyLevels(bitmap: Bitmap): Pair<Int, Int>? {
         val min = Regex("""\b(10|[1-9])\b""").find(readRegion(bitmap, 0.57f, 0.45f, 0.67f, 0.49f))?.value?.toIntOrNull()

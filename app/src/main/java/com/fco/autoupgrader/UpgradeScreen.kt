@@ -13,7 +13,7 @@ enum class UpgradeScreen {
                 .replace(Regex("\\s+"), " ")
             val compact = text.replace(" ", "") // OCR có thể ghép "thủlàm" hoặc tách từ.
             return when {
-                "muathatbai" in compact && "khongcocauthunao" in compact -> BUY_UNAVAILABLE
+                ("muathatbai" in compact || "thatbai" in compact) && ("khongcocauthu" in compact || "dieukienhientai" in compact) -> BUY_UNAVAILABLE
                 "ket qua mua so luong lon" in text -> BUY_RESULT
                 "xac nhan mua so luong lon" in text -> BUY_CONFIRM
                 "cham de thoat" in text && "thanh cong" in text -> SUCCESS

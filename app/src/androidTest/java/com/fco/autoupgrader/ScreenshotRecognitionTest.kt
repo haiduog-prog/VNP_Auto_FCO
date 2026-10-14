@@ -81,6 +81,9 @@ class ScreenshotRecognitionTest {
         assertEquals(2, scanner.countFilledGaugeBars(twoSelected))
         assertEquals(2, scanner.countSlottedFodders(twoSelected))
         assertFalse(scanner.isUpgradeGaugeFullGreen(twoSelected))
+        assertEquals(5, FodderBatchPlanner.needed(true, scanner.countFilledGaugeBars(empty), scanner.countSlottedFodders(empty), 5, false))
+        assertEquals(3, FodderBatchPlanner.needed(true, scanner.countFilledGaugeBars(twoSelected), scanner.countSlottedFodders(twoSelected), 5, false))
+        assertEquals(0, FodderBatchPlanner.needed(true, scanner.countFilledGaugeBars(full), scanner.countSlottedFodders(full), 5, true))
         assertEquals(UpgradeScreen.BUY_UNAVAILABLE, scanner.detectScreen(image("fodder-buy-unavailable.png")))
         val allBadges = image("all-upgrade-badges.png")
         for (level in 1..12) {
@@ -91,5 +94,14 @@ class ScreenshotRecognitionTest {
             val badge = detector.detectCardLevel(allBadges, Rect(cx - 74, cy - 50, cx + 74, cy + 50))
             assertEquals("Dropdown badge +$level: ${badge.method}", level, badge.level)
         }
+    }
+
+    @Test fun debugSdcardImage() = runBlocking {
+        val file = java.io.File("/sdcard/test_debug.png")
+        if (!file.exists()) return@runBlocking
+        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+        val text = scanner.readScreenText(bmp)
+        val screen = scanner.detectScreen(bmp)
+        android.util.Log.e("FCO_OCR_DEBUG", "Text:\n$text\n--> Screen: $screen")
     }
 }

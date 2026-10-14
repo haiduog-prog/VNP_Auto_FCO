@@ -9,12 +9,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.PointF
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Rect
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
@@ -22,20 +19,11 @@ import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.util.TypedValue
 import android.view.Display
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
-import android.widget.HorizontalScrollView
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
-import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,41 +35,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
-class AutoUpgradeService : AccessibilityService() {
+class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listener {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var autoJob: Job? = null
+    private var manualJob: Job? = null
     private var isRunning = false
     private var lastDetectedCardOvr: Int = 0
-    private var manualJob: Job? = null
+    private var lastBuyFailure: String? = null
 
     private lateinit var windowManager: WindowManager
     private lateinit var config: UpgradeConfig
     private lateinit var detector: CardLevelDetector
     private lateinit var fodderScanner: FodderSafetyScanner
     private lateinit var calibrationOverlay: TargetCalibrationOverlay
-
-    private var floatingRoot: View? = null
-    private var expandedPanel: LinearLayout? = null
-    private var settingsContainer: LinearLayout? = null
-    private var collapsedBubble: TextView? = null
-    private var templatePickerRow: HorizontalScrollView? = null
-    private var statusText: TextView? = null
-    private var roiPreviewImage: ImageView? = null
-    private var btnStartStop: Button? = null
-    private var btnToggleSettings: Button? = null
-    private var btnTargetLevel: Button? = null
-    private var btnFodderCount: Button? = null
-    private var btnMaxBp: Button? = null
-    private var btnOvrDelta: Button? = null
-    private var btnAutoBuy: Button? = null
-    private var btnToggleMarkers: Button? = null
-    private var isCollapsed = false
-    private var lastBuyFailure: String? = null
+    private lateinit var controlOverlay: FloatingControlOverlay
 
     private val cmdReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -107,7 +78,16 @@ class AutoUpgradeService : AccessibilityService() {
         detector = CardLevelDetector(config)
         fodderScanner = FodderSafetyScanner(this)
         calibrationOverlay = TargetCalibrationOverlay(this, windowManager, config)
-        createFloatingControlPanel()
+        controlOverlay = FloatingControlOverlay(
+            context = this,
+            windowManager = windowManager,
+            config = config,
+            getScreenSize = ::getScreenSize,
+            getLastDetectedOvr = { lastDetectedCardOvr },
+            listener = this
+        )
+        controlOverlay.createIfNeeded()
+
         runCatching {
             val filter = IntentFilter("com.fco.autoupgrader.ACTION_CMD")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -142,642 +122,40 @@ class AutoUpgradeService : AccessibilityService() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(cmdReceiver) }
         stopAutoUpgrade("Dịch vụ đóng")
-        calibrationOverlay.hide()
-        floatingRoot?.let {
-            runCatching { windowManager.removeView(it) }
-        }
-        floatingRoot = null
+        if (::calibrationOverlay.isInitialized) calibrationOverlay.hide()
+        if (::controlOverlay.isInitialized) controlOverlay.destroy()
         instance = null
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun dp(value: Int): Int {
-        return TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            resources.displayMetrics
-        ).roundToInt()
-    }
+    // --- Triển khai FloatingControlOverlay.Listener ---
 
-    @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
-    private fun createFloatingControlPanel() {
-        if (floatingRoot != null) return
-
-        val (screenW, _) = getScreenSize()
-        val panelWidth = (screenW * 0.70f).roundToInt()
-
-        val params = WindowManager.LayoutParams(
-            panelWidth,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = ((screenW - panelWidth) / 2).coerceAtLeast(0)
-            y = dp(24)
-        }
-
-        val rootWrapper = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        // 1. Nút tròn nổi khi thu gọn hoàn toàn (Collapsed Bubble)
-        val bubble = TextView(this).apply {
-            text = "⚽ Auto\nĐập Thẻ"
-            textSize = 11.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EE1F6FEB"))
-                setStroke(dp(2), Color.WHITE)
-            }
-        }
-        collapsedBubble = bubble
-
-        // 2. Bảng điều khiển (Mặc định siêu gọn - Mini Bar)
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#F2131820"))
-                setStroke(dp(1.5f.roundToInt()), Color.parseColor("#388BFD"))
-            }
-        }
-        expandedPanel = panel
-
-        // Thanh tiêu đề (Kéo di chuyển + Nút Ẩn)
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(4))
-        }
-
-        val dragTitle = TextView(this).apply {
-            text = "⚡ FCO Auto Đập Thẻ"
-            textSize = 11.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#58A6FF"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val btnCollapse = Button(this).apply {
-            text = "Ẩn ➖"
-            textSize = 10.5f
-            isAllCaps = false
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            includeFontPadding = false
-            setPadding(dp(6), dp(1), dp(6), dp(1))
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(24)
-            )
-            background = GradientDrawable().apply {
-                cornerRadius = dp(6).toFloat()
-                setColor(Color.parseColor("#30363D"))
-            }
-            setOnClickListener {
-                setPanelCollapsed(true, params, rootWrapper, panelWidth)
-            }
-        }
-
-        val btnExit = Button(this).apply {
-            text = "✕"
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F85149"))
-            includeFontPadding = false
-            setPadding(dp(7), dp(1), dp(7), dp(1))
-            minHeight = 0
-            minimumHeight = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(24)
-            ).apply {
-                marginStart = dp(5)
-            }
-            background = GradientDrawable().apply {
-                cornerRadius = dp(6).toFloat()
-                setColor(Color.parseColor("#21262D"))
-                setStroke(dp(1), Color.parseColor("#DA3633"))
-            }
-            setOnClickListener {
-                hideOverlay()
-                Toast.makeText(
-                    this@AutoUpgradeService,
-                    "Đã tắt Menu Nổi. Mở ứng dụng FCO Auto Đập Thẻ để bật lại!",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-
-        headerRow.addView(dragTitle)
-        headerRow.addView(btnCollapse)
-        headerRow.addView(btnExit)
-        panel.addView(headerRow)
-
-        attachDragListener(headerRow, params, rootWrapper, onTap = null)
-        attachDragListener(
-            bubble,
-            params,
-            rootWrapper,
-            onTap = { setPanelCollapsed(false, params, rootWrapper, panelWidth) }
-        )
-        bubble.setOnLongClickListener {
-            hideOverlay()
-            Toast.makeText(
-                this@AutoUpgradeService,
-                "Đã tắt Menu Nổi. Mở app FCO để bật lại!",
-                Toast.LENGTH_SHORT
-            ).show()
-            true
-        }
-
-        // Khung hiển thị trạng thái & ảnh cắt cấp thẻ
-        val statusCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(4)
-            }
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#1D2430"))
-                setStroke(dp(1), Color.parseColor("#30363D"))
-            }
-        }
-
-        val previewImg = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(24)).apply {
-                marginEnd = dp(6)
-            }
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.parseColor("#0D1117"))
-            config.loadTemplateBitmap(1)?.let { setImageBitmap(it) }
-        }
-        roiPreviewImage = previewImg
-
-        val bpShort = FodderSafetyScanner.formatBpShort(config.maxFodderBp)
-        val tvStatus = TextView(this).apply {
-            text = "Sẵn sàng! ${config.getGaugeModeLabel()} | ${config.getFodderOvrPresetLabel()}"
-            textSize = 10.5f
-            setTextColor(Color.WHITE)
-            maxLines = 2
-            setLineSpacing(dp(1).toFloat(), 1.05f)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        statusText = tvStatus
-
-        statusCard.addView(previewImg)
-        statusCard.addView(tvStatus)
-        panel.addView(statusCard)
-
-        // Hàng nút chính (Chỉ gồm: [▶ CHẠY TỰ ĐỘNG] & [⚙️ Cài đặt ▾])
-        val primaryRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(3)
-            }
-        }
-
-        val startBtn = makeLargeGridButton(
-            textStr = "▶ CHẠY TỰ ĐỘNG",
-            bgHex = "#238636",
-            heightDp = 34,
-            textSizeSp = 12.5f,
-            marginEndDp = 6
-        ) {
-            if (isRunning) {
-                stopAutoUpgrade("⏹ Đã dừng theo yêu cầu")
-            } else {
-                startAutoUpgrade()
-            }
-        }
-        btnStartStop = startBtn
-
-        val toggleBtn = makeLargeGridButton(
-            textStr = "⚙️ Cài đặt ▾",
-            bgHex = "#30363D",
-            heightDp = 34,
-            textSizeSp = 11.5f,
-            marginEndDp = 0
-        ) {
-            val willShow = settingsContainer?.visibility != View.VISIBLE
-            settingsContainer?.visibility = if (willShow) View.VISIBLE else View.GONE
-            (it as Button).text = if (willShow) "⚙️ Thu gọn ▴" else "⚙️ Cài đặt ▾"
-            (it as Button).background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(if (willShow) Color.parseColor("#1F6FEB") else Color.parseColor("#30363D"))
-            }
-        }
-        btnToggleSettings = toggleBtn
-
-        primaryRow.addView(startBtn)
-        primaryRow.addView(toggleBtn)
-        panel.addView(primaryRow)
-
-        // Khối cài đặt chi tiết (MẶC ĐỊNH ẨN GỌN GÀNG! Chỉ mở ra khi bấm [⚙️ Cài đặt ▾])
-        val cfgBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        settingsContainer = cfgBox
-
-        // Hàng 0 trong khối cài đặt: Nút TEST ĐỌC / QUÉT MÀN HÌNH
-        val testRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(3)
-                bottomMargin = dp(5)
-            }
-        }
-        val testBtn = makeLargeGridButton(
-            textStr = "👁 TEST ĐỌC / QUÉT THỬ THẺ & PHÔI",
-            bgHex = "#8957E5",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 0
-        ) {
-            testSingleDetection()
-        }
-        testRow.addView(testBtn)
-        cfgBox.addView(testRow)
-
-        // Lưới cài đặt Hàng 1 (Mục tiêu dừng + Số lượng phôi)
-        val gridRow1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(5)
-            }
-        }
-
-        val targetBtn = makeLargeGridButton(
-            textStr = "🎯 Đích dừng: +${config.targetLevel}",
-            bgHex = "#1F6FEB",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 6
-        ) {
-            val next = if (config.targetLevel >= 8) 2 else config.targetLevel + 1
-            config.targetLevel = next
-            (it as Button).text = "🎯 Đích dừng: +$next"
-            updateStatus("Đã chọn dừng ngay khi thẻ lên: +$next")
-        }
-        btnTargetLevel = targetBtn
-
-        val fodderCountBtn = makeLargeGridButton(
-            textStr = config.getGaugeModeLabel(),
-            bgHex = "#0969DA",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 0
-        ) {
-            config.requireFullGauge = !config.requireFullGauge
-            (it as Button).text = config.getGaugeModeLabel()
-            val desc = if (config.requireFullGauge) "Bắt buộc Full 5 vạch xanh lá mới đập "
-            else "Đập tự do (Không bắt buộc Full 5 vạch)"
-            updateStatus("Vạch đập: ${config.getGaugeModeLabel()}\n$desc")
-        }
-        btnFodderCount = fodderCountBtn
-
-        gridRow1.addView(targetBtn)
-        gridRow1.addView(fodderCountBtn)
-        cfgBox.addView(gridRow1)
-
-        // Lưới cài đặt Hàng 2 (Giới hạn Giá BP + Giới hạn OVR)
-        val gridRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(5)
-            }
-        }
-
-        val maxBpBtn = makeLargeGridButton(
-            textStr = "💰 Giá phôi <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}",
-            bgHex = "#9E6A03",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 6
-        ) {
-            val presets = UpgradeConfig.BP_PRESETS
-            val curIdx = presets.indexOfFirst { it == config.maxFodderBp }
-            val nextBp = presets[(curIdx + 1) % presets.size]
-            config.maxFodderBp = nextBp
-            val label = FodderSafetyScanner.formatBpShort(nextBp)
-            (it as Button).text = "💰 Giá phôi <= $label"
-            updateStatus("Bảo vệ BP: Chỉ mua & lấy phôi có Giá <= $label BP")
-        }
-        btnMaxBp = maxBpBtn
-
-        val ovrDeltaBtn = makeLargeGridButton(
-            textStr = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}",
-            bgHex = "#2EA043",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 0
-        ) {
-            config.fodderOvrPresetIndex = (config.fodderOvrPresetIndex + 1) % UpgradeConfig.FODDER_STRATEGIES.size
-            (it as Button).text = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}"
-            val (minO, maxO) = config.getMinMaxOvrForTarget(lastDetectedCardOvr)
-            updateStatus("Lọc OVR phôi: ${config.getFodderOvrPresetLabel()} ($minO..$maxO OVR)")
-        }
-        btnOvrDelta = ovrDeltaBtn
-
-        gridRow2.addView(maxBpBtn)
-        gridRow2.addView(ovrDeltaBtn)
-        cfgBox.addView(gridRow2)
-
-        // Hàng 3: Chế độ Tự Mua Phôi + Nút Mua Phôi Ngay (Test luồng mua)
-        val buyRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(5)
-            }
-        }
-
-        val autoBuyBtn = makeLargeGridButton(
-            textStr = "🛒 Tự mua: ${config.getAutoBuyShortLabel()}",
-            bgHex = getAutoBuyButtonColor(config.autoBuyMode),
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 6
-        ) {
-            val nextMode = (config.autoBuyMode + 1) % 3
-            config.autoBuyMode = nextMode
-            val btn = it as Button
-            btn.text = "🛒 Tự mua: ${config.getAutoBuyShortLabel()}"
-            btn.background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor(getAutoBuyButtonColor(nextMode)))
-            }
-            val desc = when (nextMode) {
-                UpgradeConfig.AUTO_BUY_WHEN_SHORT -> "Ưu tiên lấy phôi trong kho, thiếu mới tự Mua số lượng lớn"
-                UpgradeConfig.AUTO_BUY_ALWAYS -> "Mỗi lần đập sẽ vào Mua số lượng lớn mua phôi mới luôn"
-                else -> "Tắt tự mua (Chỉ dùng phôi đang có sẵn trong kho)"
-            }
-            updateStatus("🛒 Chế độ tự mua phôi: ${config.getAutoBuyShortLabel()}\n$desc")
-        }
-        btnAutoBuy = autoBuyBtn
-
-        val testBuyNowBtn = makeLargeGridButton(
-            textStr = "⚡ MUA BÙ PHÔI THIẾU",
-            bgHex = "#D29922",
-            heightDp = 33,
-            textSizeSp = 11.5f,
-            marginEndDp = 0
-        ) {
-            testSingleAutoBuy()
-        }
-
-        buyRow.addView(autoBuyBtn)
-        buyRow.addView(testBuyNowBtn)
-        cfgBox.addView(buyRow)
-
-        // Hàng công cụ phụ: Chỉnh Vị Trí Tâm & Học Mẫu Số (+1..+8)
-        val toolRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val posBtn = makeLargeGridButton(
-            textStr = "📐 Chỉnh Vị Trí Tâm",
-            bgHex = "#484F58",
-            heightDp = 30,
-            textSizeSp = 11f,
-            marginEndDp = 6
-        ) {
-            val showing = calibrationOverlay.toggle()
-            (it as Button).text = if (showing) "✅ Lưu Vị Trí" else "📐 Chỉnh Vị Trí Tâm"
-            updateStatus(
-                if (showing) "Kéo khung ROI hoặc các tâm tròn nếu muốn tinh chỉnh"
-                else "Đã khóa và lưu vị trí tâm ngắm!"
-            )
-        }
-        btnToggleMarkers = posBtn
-
-        val learnBtn = makeLargeGridButton(
-            textStr = "📸 Học Mẫu +1..+8",
-            bgHex = "#B08800",
-            heightDp = 30,
-            textSizeSp = 11f,
-            marginEndDp = 0
-        ) {
-            val picker = templatePickerRow ?: return@makeLargeGridButton
-            picker.visibility = if (picker.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            if (picker.visibility == View.VISIBLE) {
-                updateStatus("Bấm chọn đúng cấp thẻ đang hiện trên màn hình để lưu mẫu:")
-            }
-        }
-
-        toolRow.addView(posBtn)
-        toolRow.addView(learnBtn)
-        cfgBox.addView(toolRow)
-
-        // Dải nút chọn cấp thẻ (+1 .. +8)
-        val scrollPicker = HorizontalScrollView(this).apply {
-            visibility = View.GONE
-            setPadding(0, dp(8), 0, 0)
-        }
-        val pickerLinear = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        for (lvl in 1..8) {
-            val lvlBtn = Button(this).apply {
-                text = "+$lvl"
-                textSize = 13.5f
-                isAllCaps = false
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.WHITE)
-                minWidth = dp(50)
-                minimumWidth = dp(50)
-                minHeight = dp(42)
-                minimumHeight = dp(42)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    dp(42)
-                ).apply {
-                    marginEnd = dp(8)
-                }
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
-                    setColor(Color.parseColor("#30363D"))
-                    setStroke(dp(1), Color.parseColor("#58A6FF"))
-                }
-                setOnClickListener {
-                    captureAndSaveTemplateForLevel(lvl)
-                    scrollPicker.visibility = View.GONE
-                }
-            }
-            pickerLinear.addView(lvlBtn)
-        }
-        scrollPicker.addView(pickerLinear)
-        templatePickerRow = scrollPicker
-        cfgBox.addView(scrollPicker)
-
-        panel.addView(cfgBox)
-
-        rootWrapper.addView(panel)
-        rootWrapper.addView(bubble)
-
-        runCatching {
-            windowManager.addView(rootWrapper, params)
-            floatingRoot = rootWrapper
-        }
-    }
-
-    private fun getAutoBuyButtonColor(mode: Int): String {
-        return when (mode) {
-            UpgradeConfig.AUTO_BUY_WHEN_SHORT -> "#1F6FEB"
-            UpgradeConfig.AUTO_BUY_ALWAYS -> "#8957E5"
-            else -> "#484F58"
-        }
-    }
-
-    private fun setPanelCollapsed(
-        collapse: Boolean,
-        params: WindowManager.LayoutParams,
-        rootWrapper: View,
-        expandedWidth: Int
-    ) {
-        isCollapsed = collapse
-        if (collapse) {
-            expandedPanel?.visibility = View.GONE
-            collapsedBubble?.visibility = View.VISIBLE
-            params.width = dp(62)
-            params.height = dp(62)
-            params.x = 0
+    override fun onToggleStartStop() {
+        if (isRunning) {
+            stopAutoUpgrade("⏹ Đã dừng theo yêu cầu")
         } else {
-            collapsedBubble?.visibility = View.GONE
-            expandedPanel?.visibility = View.VISIBLE
-            val (screenW, _) = getScreenSize()
-            params.width = expandedWidth
-            params.height = WindowManager.LayoutParams.WRAP_CONTENT
-            params.x = ((screenW - expandedWidth) / 2).coerceAtLeast(0)
-        }
-        runCatching { windowManager.updateViewLayout(rootWrapper, params) }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragListener(
-        handleView: View,
-        params: WindowManager.LayoutParams,
-        rootWrapper: View,
-        onTap: (() -> Unit)?
-    ) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-
-        handleView.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    startX = params.x
-                    startY = params.y
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.rawX - downRawX).roundToInt()
-                    val dy = (ev.rawY - downRawY).roundToInt()
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
-                        moved = true
-                    }
-                    params.x = (startX + dx).coerceAtLeast(0)
-                    params.y = (startY + dy).coerceAtLeast(0)
-                    runCatching { windowManager.updateViewLayout(rootWrapper, params) }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved && onTap != null) {
-                        onTap()
-                    }
-                    true
-                }
-                else -> false
-            }
+            startAutoUpgrade()
         }
     }
 
-    private fun makeLargeGridButton(
-        textStr: String,
-        bgHex: String,
-        heightDp: Int,
-        textSizeSp: Float,
-        marginEndDp: Int,
-        onClick: (View) -> Unit
-    ): Button {
-        return Button(this).apply {
-            text = textStr
-            textSize = textSizeSp
-            isAllCaps = false
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            minHeight = 0
-            minimumHeight = 0
-            includeFontPadding = false
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                dp(heightDp),
-                1f
-            ).apply {
-                if (marginEndDp > 0) {
-                    marginEnd = dp(marginEndDp)
-                }
-            }
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor(bgHex))
-            }
-            setOnClickListener(onClick)
-        }
-    }
+    override fun onTestSingleDetection() = testSingleDetection()
+
+    override fun onTestSingleAutoBuy() = testSingleAutoBuy()
+
+    override fun onToggleCalibration(): Boolean = calibrationOverlay.toggle()
+
+    override fun onCaptureTemplate(level: Int) = captureAndSaveTemplateForLevel(level)
+
+    override fun onUserRequestHideOverlay() = hideOverlay()
+
+    // --- Nhận diện màn hình & cấp thẻ ---
 
     private suspend fun detectCurrentCardLevelSmart(
         screenBitmap: Bitmap,
         screenW: Int,
         screenH: Int,
-        roiRect: android.graphics.Rect
+        roiRect: Rect
     ): DetectionResult {
         if (fodderScanner.detectScreen(screenBitmap) != UpgradeScreen.MAIN) {
             return DetectionResult(null, 0f, "Không phải màn nâng cấp", null)
@@ -785,7 +163,7 @@ class AutoUpgradeService : AccessibilityService() {
         val hasPreSlotted = fodderScanner.hasPreSlottedFodder(screenBitmap)
         if (hasPreSlotted) {
             val shiftPx = (0.0472f * screenW).roundToInt()
-            val shiftedRect = android.graphics.Rect(
+            val shiftedRect = Rect(
                 (roiRect.left - shiftPx).coerceAtLeast(0),
                 roiRect.top,
                 (roiRect.right - shiftPx).coerceAtLeast(10),
@@ -801,21 +179,26 @@ class AutoUpgradeService : AccessibilityService() {
                     croppedBitmap = res.croppedBitmap
                 )
             }
-            return res // Không đọc ô dự kiến cũ như thể đó là cấp hiện tại.
+            return res
         }
         return detector.detectCardLevel(screenBitmap, roiRect)
     }
 
     private suspend fun detectResultLevel(bitmap: Bitmap): DetectionResult = detector.detectCardLevel(
-        bitmap, android.graphics.Rect(
-            (0.787f * bitmap.width).roundToInt(), (0.599f * bitmap.height).roundToInt(),
-            (0.858f * bitmap.width).roundToInt(), (0.625f * bitmap.height).roundToInt()))
+        bitmap,
+        Rect(
+            (0.787f * bitmap.width).roundToInt(),
+            (0.599f * bitmap.height).roundToInt(),
+            (0.858f * bitmap.width).roundToInt(),
+            (0.625f * bitmap.height).roundToInt()
+        )
+    )
 
     private fun isGameForeground(): Boolean = runCatching {
-        rootInActiveWindow?.packageName?.toString() == GAME_PACKAGE ||
-            windows.any { it.isActive && it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
-                it.root?.packageName?.toString() == GAME_PACKAGE }
-    }.getOrDefault(false)
+        val rootPkg = rootInActiveWindow?.packageName?.toString()
+        if (rootPkg == GAME_PACKAGE) return true
+        windows.any { it.root?.packageName?.toString() == GAME_PACKAGE }
+    }.getOrDefault(true)
 
     private suspend fun requireScreen(expected: UpgradeScreen): Bitmap? {
         if (!isGameForeground()) {
@@ -832,6 +215,8 @@ class AutoUpgradeService : AccessibilityService() {
         return null
     }
 
+    // --- Các tác vụ kiểm tra / Test đơn lẻ ---
+
     private fun testSingleDetection() {
         if (isRunning || manualJob?.isActive == true) return
         manualJob = serviceScope.launch {
@@ -844,9 +229,12 @@ class AutoUpgradeService : AccessibilityService() {
             val (w, h) = getScreenSize()
             val roiRect = config.getRoiPixelRect(w, h)
             val screen = fodderScanner.detectScreen(shot)
-            val res = if (screen == UpgradeScreen.SUCCESS || screen == UpgradeScreen.FAILURE)
-                detectResultLevel(shot) else detectCurrentCardLevelSmart(shot, w, h, roiRect)
-            res.croppedBitmap?.let { roiPreviewImage?.setImageBitmap(it) }
+            val res = if (screen == UpgradeScreen.SUCCESS || screen == UpgradeScreen.FAILURE) {
+                detectResultLevel(shot)
+            } else {
+                detectCurrentCardLevelSmart(shot, w, h, roiRect)
+            }
+            res.croppedBitmap?.let { controlOverlay.setPreviewBitmap(it) }
 
             val detectedOvr = if (screen == UpgradeScreen.MAIN) fodderScanner.detectCurrentCardOvr(shot) else null
             if (detectedOvr != null) {
@@ -858,8 +246,10 @@ class AutoUpgradeService : AccessibilityService() {
             val gaugeStr = if (isFullGreen) "🟢 FULL 5 VẠCH XANH LÁ" else "📊 Vạch: $filledBars/5"
 
             if (screen == UpgradeScreen.OWNED_FODDER || screen == UpgradeScreen.BULK_BUY) {
-                updateStatus("Bảng phôi: $gaugeStr | ${fodderScanner.countSlottedFodders(shot)}/5 phôi\n" +
-                    if (isFullGreen) "Đã đủ thanh, không thêm/mua." else "Chưa đầy: Cần thêm phôi hợp lệ hoặc mua khi thiếu.")
+                updateStatus(
+                    "Bảng phôi: $gaugeStr | ${fodderScanner.countSlottedFodders(shot)}/5 phôi\n" +
+                            if (isFullGreen) "Đã đủ thanh, không thêm/mua." else "Chưa đầy: Cần thêm phôi hợp lệ hoặc mua khi thiếu."
+                )
                 return@launch
             }
 
@@ -873,7 +263,7 @@ class AutoUpgradeService : AccessibilityService() {
                 val bpLim = FodderSafetyScanner.formatBpShort(config.maxFodderBp)
                 updateStatus(
                     "✅ Thẻ +${res.level} | OVR ${detectedOvr ?: "chưa rõ"} | $gaugeStr\n" +
-                        "🛡️ Phôi [+1] OVR $minO..$maxO & Giá <= $bpLim"
+                            "🛡️ Phôi [+1] OVR $minO..$maxO & Giá <= $bpLim"
                 )
             } else {
                 val (minO, maxO) = config.getMinMaxOvrForTarget(lastDetectedCardOvr)
@@ -887,7 +277,7 @@ class AutoUpgradeService : AccessibilityService() {
                     val foundStr = report.safeRows.joinToString(", ") { "${it.ovr}(${it.priceText})" }
                     updateStatus(
                         "✅ Có ${report.safeRows.size} phôi hợp lệ: $foundStr\n" +
-                            "🛡️ ${report.rejectedSummary}"
+                                "🛡️ ${report.rejectedSummary}"
                     )
                 } else {
                     updateStatus("⚠️ Chưa rõ số cấp thẻ. $gaugeStr")
@@ -896,17 +286,49 @@ class AutoUpgradeService : AccessibilityService() {
         }
     }
 
-    /**
-     * Nút test nhanh luồng tự mua số phôi còn thiếu (Mua số lượng lớn) ngay trên màn hình hiện tại.
-     */
     private fun testSingleAutoBuy() {
         if (isRunning || manualJob?.isActive == true) return
         manualJob = serviceScope.launch {
             try {
                 val (w, h) = getScreenSize()
-                val initial = takeScreenBitmapSafely()
-                val initialScreen = initial?.let { fodderScanner.detectScreen(it) }
-                if (initialScreen == UpgradeScreen.OWNED_FODDER || initialScreen == UpgradeScreen.BULK_BUY) {
+                checkAndUnlockGameBoosterIfNeeded(w, h)
+                var screen = UpgradeScreen.UNKNOWN
+                var initial: Bitmap? = null
+                repeat(4) {
+                    if (screen == UpgradeScreen.UNKNOWN) {
+                        initial = takeScreenBitmapSafely()
+                        screen = initial?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
+                        if (screen == UpgradeScreen.UNKNOWN) delay(350L)
+                    }
+                }
+                android.util.Log.i("FCO_BUY", "testSingleAutoBuy detected initial: $screen")
+                if (screen == UpgradeScreen.BUY_UNAVAILABLE) {
+                    updateStatus("Đóng thông báo 'Mua thất bại'...")
+                    performHumanTap(PointF(0.500f * w, 0.625f * h))
+                    delay(800L)
+                    updateStatus("Bấm 'Tìm kiếm lại'...")
+                    performHumanTap(PointF(0.180f * w, 0.968f * h))
+                    delay(1100L)
+                    repeat(3) {
+                        initial = takeScreenBitmapSafely()
+                        screen = initial?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
+                        if (screen != UpgradeScreen.UNKNOWN) return@repeat
+                        delay(350L)
+                    }
+                }
+                if (screen == UpgradeScreen.BULK_BUY || screen == UpgradeScreen.BUY_UNAVAILABLE) {
+                    val ovr = lastDetectedCardOvr.takeIf { it > 0 } ?: 108
+                    val (min, max) = config.getMinMaxOvrForTarget(ovr)
+                    val needed = 5
+                    updateStatus("⚡ Mua bù $needed phôi (OVR $min..$max)...")
+                    val available = performBulkBuyFodder(w, h, needed, min, max)
+                    updateStatus(
+                        if (available) "Đã mua $needed phôi thành công."
+                        else lastBuyFailure ?: "Dừng: Mua phôi không thành công."
+                    )
+                    return@launch
+                }
+                if (screen == UpgradeScreen.OWNED_FODDER) {
                     if (!performHumanTap(PointF(0.934f * w, 0.364f * h))) return@launch
                     delay(1100L)
                 }
@@ -925,12 +347,21 @@ class AutoUpgradeService : AccessibilityService() {
                     return@launch
                 }
                 lastDetectedCardOvr = ovr
+                val needed = neededFodderBatch(shot)
+                if (needed <= 0) {
+                    updateStatus("Không mua thêm: Đã đủ phôi/thanh.")
+                    return@launch
+                }
                 if (!performHumanTap(config.getOpenFodderSlotPoint(w, h))) return@launch
                 delay(1100L)
                 val (min, max) = config.getMinMaxOvrForTarget(ovr)
-                val available = performBulkBuyFodder(w, h, 1, min, max)
-                updateStatus(if (available) "Đã xác minh có phôi hợp lệ trong kho." else "Dừng: Không xác minh được phôi sau mua.")
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                updateStatus("⚡ Mua bù $needed phôi (OVR $min..$max)...")
+                val available = performBulkBuyFodder(w, h, needed, min, max)
+                updateStatus(
+                    if (available) "Đã mua $needed phôi thành công và về kho."
+                    else lastBuyFailure ?: "Dừng: Mua phôi không thành công."
+                )
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 updateStatus("Dừng mua: ${error.javaClass.simpleName}")
@@ -957,7 +388,7 @@ class AutoUpgradeService : AccessibilityService() {
                 updateStatus("❌ Khung ROI không hợp lệ")
                 return@launch
             }
-            roiPreviewImage?.setImageBitmap(cropped)
+            controlOverlay.setPreviewBitmap(cropped)
             val ok = config.saveTemplateBitmap(level, cropped)
             val savedList = config.getSavedTemplateLevels().joinToString(", ") { "+$it" }
             if (ok) {
@@ -968,14 +399,15 @@ class AutoUpgradeService : AccessibilityService() {
         }
     }
 
+    // --- Luồng Auto Nâng Cấp Chính ---
+
     private fun startAutoUpgrade() {
         if (isRunning || manualJob?.isActive == true) return
         calibrationOverlay.hide()
-        btnToggleMarkers?.text = "📐 Chỉnh Vị Trí Tâm"
         isRunning = true
         lastDetectedCardOvr = 0
-        settingsContainer?.visibility = View.GONE
-        btnStartStop?.text = "⏹ DỪNG LẠI"
+        controlOverlay.setRunningState(true)
+
         autoJob = serviceScope.launch {
             try {
                 var unknownStreak = 0
@@ -1014,6 +446,11 @@ class AutoUpgradeService : AccessibilityService() {
                             delay(1200L)
                             continue
                         }
+                        UpgradeScreen.BUY_UNAVAILABLE -> {
+                            performHumanTap(PointF(w * 0.500f, h * 0.625f))
+                            delay(800L)
+                            continue
+                        }
                         UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY -> {
                             if (++unknownStreak >= 3) {
                                 stopAutoUpgrade("Dừng: Không trở lại được màn nâng cấp.")
@@ -1034,7 +471,7 @@ class AutoUpgradeService : AccessibilityService() {
                     val roi = config.getRoiPixelRect(w, h)
                     val level = detectCurrentCardLevelSmart(shot, w, h, roi)
                     val ovr = fodderScanner.detectCurrentCardOvr(shot)
-                    level.croppedBitmap?.let { roiPreviewImage?.setImageBitmap(it) }
+                    level.croppedBitmap?.let { controlOverlay.setPreviewBitmap(it) }
                     if (level.level == null || level.confidence < 0.90f || ovr == null) {
                         if (++unknownStreak >= 3) stopAutoUpgrade("Dừng: Chưa đọc chắc cấp/OVR hiện tại.")
                         delay(1000L)
@@ -1069,7 +506,8 @@ class AutoUpgradeService : AccessibilityService() {
                     if (finalLevel.level != level.level || finalLevel.confidence < 0.90f || finalOvr != ovr ||
                         finalLevel.level >= config.targetLevel ||
                         (config.requireFullGauge && !fodderScanner.isUpgradeGaugeFullGreen(finalShot)) ||
-                        (!config.requireFullGauge && fodderScanner.countSlottedFodders(finalShot) < config.fodderCountPerUpgrade)) {
+                        (!config.requireFullGauge && fodderScanner.countSlottedFodders(finalShot) < config.fodderCountPerUpgrade)
+                    ) {
                         stopAutoUpgrade("Dừng: Cấp/OVR/phôi thay đổi hoặc chưa rõ trước nâng cấp.")
                         break
                     }
@@ -1085,10 +523,9 @@ class AutoUpgradeService : AccessibilityService() {
                         val next = takeScreenBitmapSafely()
                         nextScreen = next?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
                         if (nextScreen != UpgradeScreen.UNKNOWN) break
-                        delay(1000L) // Chờ hiệu ứng/kết nối, không chạm trên màn không rõ.
+                        delay(1000L)
                     }
                     if (nextScreen == UpgradeScreen.UPGRADE_CONFIRM) {
-                        // Chỉ xác nhận khi OCR nhận đúng tiêu đề popup, không bấm lặp theo thời gian.
                         if (!performHumanTap(config.getPopupConfirmPoint(w, h))) {
                             stopAutoUpgrade("Dừng: Chạm xác nhận thất bại.")
                             break
@@ -1099,13 +536,13 @@ class AutoUpgradeService : AccessibilityService() {
                     }
                     delay(config.postUpgradeWaitMs)
                 }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 stopAutoUpgrade("Dừng: Lỗi xử lý ${error.javaClass.simpleName}.")
             } finally {
                 isRunning = false
-                btnStartStop?.text = "▶ CHẠY TỰ ĐỘNG"
+                controlOverlay.setRunningState(false)
             }
         }
     }
@@ -1117,24 +554,33 @@ class AutoUpgradeService : AccessibilityService() {
         else fodderScanner.countSlottedFodders(shot) >= config.fodderCountPerUpgrade
 
     private fun neededFodderBatch(shot: Bitmap): Int = FodderBatchPlanner.needed(
-        config.requireFullGauge, fodderScanner.countFilledGaugeBars(shot),
-        fodderScanner.countSlottedFodders(shot), config.fodderCountPerUpgrade, fodderReady(shot))
+        config.requireFullGauge,
+        fodderScanner.countFilledGaugeBars(shot),
+        fodderScanner.countSlottedFodders(shot),
+        config.fodderCountPerUpgrade,
+        fodderReady(shot)
+    )
 
-    /** Giữ bảng phôi mở, kiểm tra thanh trước và sau từng phôi, kể cả trước khi mua. */
     private suspend fun fillFodderUntilReady(w: Int, h: Int, minOvr: Int, maxOvr: Int): Boolean {
         lastBuyFailure = null
         repeat(6) {
             if (!fodderWorkActive()) return false
             val shot = takeScreenBitmapSafely() ?: return false
-            val screen = fodderScanner.detectScreen(shot)
+            var screen = fodderScanner.detectScreen(shot)
+            if (screen == UpgradeScreen.BUY_UNAVAILABLE) {
+                performHumanTap(PointF(0.500f * w, 0.625f * h))
+                delay(800L)
+                val afterDismiss = takeScreenBitmapSafely() ?: return false
+                screen = fodderScanner.detectScreen(afterDismiss)
+            }
             if (screen !in setOf(UpgradeScreen.MAIN, UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY)) return false
             updateStatus("Phôi: ${fodderScanner.countFilledGaugeBars(shot)}/5 vạch, ${fodderScanner.countSlottedFodders(shot)}/5 ô")
             if (fodderReady(shot)) return true
             if (fodderScanner.countEmptyFodderSlots(shot) == 0) return false
             when (screen) {
                 UpgradeScreen.MAIN -> {
-                    val filled = fodderScanner.countSlottedFodders(shot)
                     val slotXs = floatArrayOf(0.184f, 0.342f, 0.500f, 0.658f, 0.816f)
+                    val filled = fodderScanner.countSlottedFodders(shot).coerceIn(0, slotXs.lastIndex)
                     if (!performHumanTap(PointF(slotXs[filled] * w, 0.678f * h))) return false
                     delay(1100L)
                     val opened = takeScreenBitmapSafely() ?: return false
@@ -1154,48 +600,56 @@ class AutoUpgradeService : AccessibilityService() {
             val before = fodderScanner.countSlottedFodders(owned)
             val needed = neededFodderBatch(owned)
             if (needed == 0) return false
-            var boughtCount = 0
+
+            var totalSelected = 0
             if (config.autoBuyMode == UpgradeConfig.AUTO_BUY_ALWAYS) {
-                updateStatus("Mua một lượt $needed phôi, tối đa ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)} mỗi phôi...")
+                updateStatus("Mua luôn $needed phôi (OVR $minOvr..$maxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
                 if (!performBulkBuyFodder(w, h, needed, minOvr, maxOvr)) return false
-                boughtCount = needed
+                if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
+                totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, maxOvr, 5)
+            } else {
+                val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, maxOvr, 5)
+                totalSelected += fromStock
+
+                val currentOwned = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
+                if (fodderReady(currentOwned)) return true
+
+                val stillNeeded = neededFodderBatch(currentOwned)
+                if (stillNeeded > 0 && config.autoBuyMode == UpgradeConfig.AUTO_BUY_WHEN_SHORT) {
+                    updateStatus("Còn thiếu: Tự mua $stillNeeded phôi (OVR $minOvr..$maxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
+                    if (!performBulkBuyFodder(w, h, stillNeeded, minOvr, maxOvr)) return false
+                    delay(600L)
+                    if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
+                    val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxOvr, 5)
+                    totalSelected += fromBuy
+                }
             }
-            var selected = selectSafeFodderInOwnedTab(w, h, needed, minOvr, maxOvr, 5)
-            if (config.autoBuyMode == UpgradeConfig.AUTO_BUY_WHEN_SHORT) {
-                val beforeBuy = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
-                if (fodderReady(beforeBuy)) return true
-                val buyCount = neededFodderBatch(beforeBuy)
-                if (buyCount == 0) return false
-                updateStatus("Còn thiếu: Mua một lượt $buyCount phôi, tối đa ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)} mỗi phôi...")
-                if (!performBulkBuyFodder(w, h, buyCount, minOvr, maxOvr)) return false
-                boughtCount = buyCount
-                selected = selectSafeFodderInOwnedTab(w, h, buyCount, minOvr, maxOvr, 5)
-            }
+
             val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
             if (fodderReady(after)) return true
-            if (boughtCount > 0 && selected < boughtCount) {
-                lastBuyFailure = "Dừng: Chưa xác minh đủ $boughtCount phôi đã đặt mua; thanh chưa đầy. Không mua lại."
-                return false
-            }
-            if (selected == 0 || fodderScanner.countSlottedFodders(after) <= before) return false
+            if (totalSelected == 0 || fodderScanner.countSlottedFodders(after) <= before) return false
         }
         return false
     }
 
-    /** Test chọn/mua phôi tới khi đủ thanh; không bấm nâng cấp. */
     private fun testFillFodder() {
         if (isRunning || manualJob?.isActive == true) return
         manualJob = serviceScope.launch {
             try {
                 val (w, h) = getScreenSize()
                 val initial = takeScreenBitmapSafely() ?: return@launch
-                val screen = fodderScanner.detectScreen(initial)
+                var screen = fodderScanner.detectScreen(initial)
+                if (screen == UpgradeScreen.BUY_UNAVAILABLE) {
+                    performHumanTap(PointF(0.500f * w, 0.625f * h))
+                    delay(800L)
+                    val afterDismiss = takeScreenBitmapSafely() ?: return@launch
+                    screen = fodderScanner.detectScreen(afterDismiss)
+                }
                 if (screen in setOf(UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY)) {
                     if (fodderReady(initial)) {
                         updateStatus("Thanh đã đủ: Không thêm/mua phôi.")
                         return@launch
                     }
-                    // Đọc thẻ chính một lần vì bảng phôi che cấp/OVR của cầu thủ nâng cấp.
                     if (!performHumanTap(PointF(0.934f * w, 0.364f * h))) return@launch
                     delay(1100L)
                 }
@@ -1209,9 +663,11 @@ class AutoUpgradeService : AccessibilityService() {
                 lastDetectedCardOvr = ovr
                 val (min, max) = config.getMinMaxOvrForTarget(ovr)
                 val ready = fillFodderUntilReady(w, h, min, max)
-                updateStatus(if (ready) "Đủ thanh/phôi. Test dừng tại bảng chọn, chưa nâng cấp."
-                    else lastBuyFailure ?: "Dừng: Chưa đủ thanh/phôi hợp lệ. Chưa nâng cấp.")
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                updateStatus(
+                    if (ready) "Đủ thanh/phôi. Test dừng tại bảng chọn, chưa nâng cấp."
+                    else lastBuyFailure ?: "Dừng: Chưa đủ thanh/phôi hợp lệ. Chưa nâng cấp."
+                )
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 updateStatus("Dừng chọn phôi: ${error.javaClass.simpleName}")
@@ -1219,7 +675,6 @@ class AutoUpgradeService : AccessibilityService() {
         }
     }
 
-    /** Quét và tích chọn tối đa [neededFodder] thẻ phôi an toàn trong tab kho. */
     private suspend fun selectSafeFodderInOwnedTab(
         screenW: Int,
         screenH: Int,
@@ -1248,17 +703,17 @@ class AutoUpgradeService : AccessibilityService() {
                     if (!fodderWorkActive() || selectedCount >= neededFodder) break
                     updateStatus(
                         "🛡️ Chọn phôi $selectedCount/$neededFodder: OVR ${row.ovr} (${row.priceText})\n" +
-                            scanReport.rejectedSummary
+                                scanReport.rejectedSummary
                     )
                     val beforeCount = fodderScanner.countSlottedFodders(listShot)
                     if (!performHumanTap(row.checkboxPoint)) return selectedCount
                     delay(randomJitterDelay(360L))
                     val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
                     if (!fodderScanner.isRowAlreadyTicked(after, screenW, row.rowCenterY) &&
-                        fodderScanner.countSlottedFodders(after) <= beforeCount) return selectedCount
+                        fodderScanner.countSlottedFodders(after) <= beforeCount
+                    ) return selectedCount
                     selectedCount++
                     if (fodderScanner.isUpgradeGaugeFullGreen(after)) return selectedCount
-                    // Danh sách có thể dịch sau khi tích; quét lại thay vì dùng tọa độ cũ.
                     break
                 }
             }
@@ -1282,15 +737,21 @@ class AutoUpgradeService : AccessibilityService() {
             if (minVis != null && minVis > maxAllowedOvr) {
                 scrollAttempt++
                 if (scrollAttempt <= maxScrolls) {
-                    updateStatus("🔼 Danh sách đang ở OVR $minVis -> Cuộn lên tìm phôi...")
-                    performFodderListScrollUp(screenW, screenH)
+                    updateStatus("🔼 Danh sách đang ở OVR $minVis > $maxAllowedOvr -> Cuộn xuống tìm phôi...")
+                    performFodderListScrollDown(screenW, screenH)
                     delay(randomJitterDelay(880L))
                 }
                 continue
             }
 
-            if (maxVis != null && maxVis > maxAllowedOvr) {
-                break
+            if (maxVis != null && maxVis < minAllowedOvr) {
+                scrollAttempt++
+                if (scrollAttempt <= maxScrolls) {
+                    updateStatus("🔽 Danh sách đang ở OVR $maxVis < $minAllowedOvr -> Cuộn lên tìm phôi...")
+                    performFodderListScrollUp(screenW, screenH)
+                    delay(randomJitterDelay(880L))
+                }
+                continue
             }
 
             scrollAttempt++
@@ -1303,16 +764,12 @@ class AutoUpgradeService : AccessibilityService() {
         return selectedCount
     }
 
-    /**
-     * Thực hiện luồng tự động mua phôi tại tab "Mua số lượng lớn":
-     * 1. Bấm sang tab "Mua số lượng lớn" (0.792, 0.405)
-     * 2. Chỉnh OVR mục tiêu (ví dụ 113 ~ 115) nếu chưa khớp
-     * 3. Kiểm tra ô "Giá tối đa mỗi mục" (0.639, 0.688)
-     * 4. Chỉnh "Số lượng" (1..5)
-     * 5. Bấm "Mua số lượng lớn" -> Xác nhận mua -> Đóng bảng kết quả
-     */
     private suspend fun performBulkBuyFodder(
-        screenW: Int, screenH: Int, buyCount: Int, minOvr: Int, maxOvr: Int
+        screenW: Int,
+        screenH: Int,
+        buyCount: Int,
+        minOvr: Int,
+        maxOvr: Int
     ): Boolean {
         lastBuyFailure = null
         val desiredBp = config.maxFodderBp
@@ -1324,7 +781,8 @@ class AutoUpgradeService : AccessibilityService() {
                 val initialShot = takeScreenBitmapSafely() ?: return false
                 initialScreen = fodderScanner.detectScreen(initialShot)
                 if (initialScreen in setOf(UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY) &&
-                    (fodderReady(initialShot) || fodderScanner.countEmptyFodderSlots(initialShot) < count)) {
+                    (fodderReady(initialShot) || fodderScanner.countEmptyFodderSlots(initialShot) < count)
+                ) {
                     updateStatus("Không mua thêm: Đã đủ thanh/phôi hoặc không đủ ô trống.")
                     return false
                 }
@@ -1333,11 +791,17 @@ class AutoUpgradeService : AccessibilityService() {
         }
         android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, OVR $minOvr..$maxOvr, BP $desiredBp")
         when (initialScreen) {
+            UpgradeScreen.BUY_UNAVAILABLE -> {
+                performHumanTap(PointF(0.500f * screenW, 0.625f * screenH))
+                delay(800L)
+                performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
+                delay(1000L)
+            }
             UpgradeScreen.OWNED_FODDER -> {
                 if (!performHumanTap(PointF(0.792f * screenW, 0.405f * screenH))) return false
                 delay(1100L)
             }
-            UpgradeScreen.BULK_BUY -> Unit // Game nhớ tab đã mở ở lần trước.
+            UpgradeScreen.BULK_BUY -> Unit
             else -> return false
         }
         var tab = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
@@ -1348,7 +812,7 @@ class AutoUpgradeService : AccessibilityService() {
                 delay(650L)
                 val dropdown = takeScreenBitmapSafely() ?: return false
                 val choice = if (x == 0.935f) fodderScanner.findDiamondChoice(dropdown)
-                    else fodderScanner.findLevelOneChoice(dropdown)
+                else fodderScanner.findLevelOneChoice(dropdown)
                 if (choice == null || !performHumanTap(choice)) return false
                 delay(650L)
                 if (requireScreen(UpgradeScreen.BULK_BUY) == null) return false
@@ -1368,101 +832,103 @@ class AutoUpgradeService : AccessibilityService() {
         if (currentRange != (minOvr to maxOvr)) {
             val lowerFirst = currentRange != null && minOvr < currentRange.first
             val firstOk = if (lowerFirst) enter(0.660f, 0.526f, minOvr.toString())
-                else enter(0.875f, 0.526f, maxOvr.toString())
+            else enter(0.875f, 0.526f, maxOvr.toString())
             if (!firstOk) return false
             val secondOk = if (lowerFirst) enter(0.875f, 0.526f, maxOvr.toString())
-                else enter(0.660f, 0.526f, minOvr.toString())
+            else enter(0.660f, 0.526f, minOvr.toString())
             if (!secondOk) return false
         }
         val priceShot = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
         val currentPrice = fodderScanner.scanBulkBuyCurrentPrice(priceShot)
         android.util.Log.i("FCO_BUY", "Giá hiện tại $currentPrice")
-        val budget = desiredBp / 10_000L * 10_000L
+        val budget = (desiredBp / 10_000L) * 10_000L
         if (currentPrice != budget && !enter(0.639f, 0.688f, (budget / 10_000L).toString())) return false
+
+        val decPoint = PointF(0.585f * screenW, 0.759f * screenH)
+        val incPoint = PointF(0.913f * screenW, 0.759f * screenH)
+
         repeat(4) {
-            if (!performHumanTap(PointF(0.562f * screenW, 0.761f * screenH))) return false
-            delay(180L)
+            if (!performHumanTap(decPoint)) return false
+            delay(280L)
         }
         repeat(count - 1) {
-            if (!performHumanTap(PointF(0.889f * screenW, 0.761f * screenH))) return false
-            delay(180L)
+            if (!performHumanTap(incPoint)) return false
+            delay(280L)
         }
         delay(450L)
+
         suspend fun verifiedForm(): Bitmap? {
             val form = requireScreen(UpgradeScreen.BULK_BUY) ?: return null
-            return form.takeIf {
-                fodderScanner.scanBulkBuyCurrentPrice(it) == budget &&
-                    fodderScanner.scanBulkBuyCurrentOvrRange(it) == (minOvr to maxOvr) &&
-                    fodderScanner.scanBulkBuyQuantity(it) == count &&
-                    fodderScanner.isBulkBuyOneToDiamond(it) && config.maxFodderBp == desiredBp &&
-                    !fodderReady(it) && fodderScanner.countEmptyFodderSlots(it) >= count
-            }
+            val priceOk = fodderScanner.scanBulkBuyCurrentPrice(form) == budget
+            val ovrOk = fodderScanner.scanBulkBuyCurrentOvrRange(form) == (minOvr to maxOvr)
+            val gradeOk = fodderScanner.isBulkBuyOneToDiamond(form)
+            val detectedQty = fodderScanner.scanBulkBuyQuantity(form)
+            val qtyOk = (detectedQty == null || detectedQty == count)
+            return if (priceOk && ovrOk && gradeOk && qtyOk && config.maxFodderBp == desiredBp && !fodderReady(form)) form else null
         }
-        var form = verifiedForm() ?: run {
-            updateStatus("Dừng mua: Giá/OVR/số lượng/cấp chưa khớp sau khi nhập.")
-            return false
-        }
-        if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) {
-            if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) return false
-            delay(1000L)
-            form = verifiedForm() ?: return false
-        }
-        if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) return false
-        if (!performHumanTap(PointF(0.680f * screenW, 0.968f * screenH))) return false
-        delay(1100L)
-        val confirm = requireScreen(UpgradeScreen.BUY_CONFIRM) ?: run {
-            updateStatus("Dừng mua: Không nhận được popup xác nhận. Không nới dải OVR.")
-            return false
-        }
-        if (config.maxFodderBp != desiredBp || !fodderScanner.isGreenButtonAt(confirm, 0.736f, 0.726f)) return false
-        if (!performHumanTap(PointF(0.736f * screenW, 0.726f * screenH))) return false
-        for (poll in 1..10) {
-            delay(900L)
-            if (!isGameForeground()) return false
-            val result = takeScreenBitmapSafely() ?: continue
-            val resultScreen = fodderScanner.detectScreen(result)
-            if (resultScreen == UpgradeScreen.BUY_UNAVAILABLE) {
-                lastBuyFailure = "Dừng: Chợ không có phôi OVR $minOvr..$maxOvr giá ≤ ${FodderSafetyScanner.formatBpShort(desiredBp)}. Chưa đủ thanh."
-                updateStatus(lastBuyFailure!!)
+        val maxBuyAttempts = 4
+        for (buyAttempt in 1..maxBuyAttempts) {
+            if (!fodderWorkActive() || !isGameForeground()) return false
+            var form = verifiedForm() ?: run {
+                updateStatus("Dừng mua: Giá/OVR/cấp chưa khớp sau khi nhập.")
                 return false
             }
-            if (resultScreen != UpgradeScreen.BUY_RESULT) continue
-            // Chỉ đóng bảng nhận diện được. Kho được quét lại để xác minh phôi thực sự có sẵn.
-            if (!fodderScanner.isGreenButtonAt(result, 0.500f, 0.886f)) return false
-            if (!performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))) return false
-            delay(900L)
-            // Game có thể về thẳng tab kho sau khi đóng kết quả mua.
-            val afterResult = takeScreenBitmapSafely() ?: return false
-            when (fodderScanner.detectScreen(afterResult)) {
-                UpgradeScreen.OWNED_FODDER -> Unit
-                UpgradeScreen.BULK_BUY -> {
-                    if (!performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) return false
-                    delay(1000L)
+            if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) {
+                if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) return false
+                delay(1000L)
+                form = verifiedForm() ?: return false
+            }
+            if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) return false
+            if (!performHumanTap(PointF(0.680f * screenW, 0.968f * screenH))) return false
+            delay(1100L)
+            val confirm = requireScreen(UpgradeScreen.BUY_CONFIRM) ?: run {
+                updateStatus("Dừng mua: Không nhận được popup xác nhận. Không nới dải OVR.")
+                return false
+            }
+            if (config.maxFodderBp != desiredBp || !fodderScanner.isGreenButtonAt(confirm, 0.736f, 0.726f)) return false
+            if (!performHumanTap(PointF(0.736f * screenW, 0.726f * screenH))) return false
+
+            var boughtSuccess = false
+            for (poll in 1..10) {
+                delay(900L)
+                if (!isGameForeground()) return false
+                val result = takeScreenBitmapSafely() ?: continue
+                val resultScreen = fodderScanner.detectScreen(result)
+                if (resultScreen == UpgradeScreen.BUY_UNAVAILABLE) {
+                    performHumanTap(PointF(0.500f * screenW, 0.625f * screenH))
+                    delay(700L)
+                    if (buyAttempt < maxBuyAttempts) {
+                        updateStatus("🔄 Chưa có phôi ($buyAttempt/$maxBuyAttempts). Bấm 'Tìm kiếm lại' & thử mua tiếp...")
+                        performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
+                        delay(1200L)
+                    } else {
+                        lastBuyFailure = "Dừng: Đã thử mua lại $maxBuyAttempts lần nhưng chợ chưa có phôi OVR $minOvr..$maxOvr giá ≤ ${FodderSafetyScanner.formatBpShort(desiredBp)}."
+                        updateStatus(lastBuyFailure!!)
+                    }
+                    break
                 }
-                else -> return false
+                if (resultScreen != UpgradeScreen.BUY_RESULT) continue
+                if (!fodderScanner.isGreenButtonAt(result, 0.500f, 0.886f)) return false
+                if (!performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))) return false
+                delay(900L)
+                val afterResult = takeScreenBitmapSafely() ?: return false
+                when (fodderScanner.detectScreen(afterResult)) {
+                    UpgradeScreen.OWNED_FODDER -> Unit
+                    UpgradeScreen.BULK_BUY -> {
+                        if (!performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) return false
+                        delay(1000L)
+                    }
+                    else -> return false
+                }
+                if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
+                boughtSuccess = true
+                break
             }
-            if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
-            // Bước chọn phôi của lượt mua gộp sẽ cuộn và xác minh đủ số đã đặt mua.
-            // Không yêu cầu tất cả phôi phải xuất hiện cùng lúc trên một khung nhìn.
-            if (count > 1) return true
-            repeat(3) {
-                val refreshed = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
-                val rows = fodderScanner.scanVisibleFodderRows(refreshed, minOvr, maxOvr, desiredBp)
-                android.util.Log.i("FCO_BUY", "Kho sau mua: ${rows.safeRows.size} phôi; ${rows.rejectedSummary}")
-                if (rows.safeRows.isNotEmpty()) return true
-                delay(900L) // Kho có thể cập nhật chậm sau giao dịch.
-            }
-            return false
+            if (boughtSuccess) return true
         }
-        updateStatus("Dừng mua: Chưa xác minh được kết quả mua. Không thử mua lại.")
         return false
     }
 
-    /**
-     * Chạm mở ô nhập số của FC Online M và truyền thẳng chuỗi số vào android.widget.EditText
-     * qua AccessibilityNodeInfo.ACTION_SET_TEXT (không phụ thuộc bàn phím Samsung/Gboard trên Android 15),
-     * sau đó bấm nút OK.
-     */
     private suspend fun inputNumberIntoGameField(
         fieldTapPt: PointF,
         textToEnter: String,
@@ -1550,45 +1016,35 @@ class AutoUpgradeService : AccessibilityService() {
         return null
     }
 
+    // --- Điều khiển trạng thái & Thao tác hệ thống ---
+
     fun stopAutoUpgrade(reason: String) {
         manualJob?.cancel()
         isRunning = false
         autoJob?.cancel()
         autoJob = null
-        btnStartStop?.text = "▶ CHẠY TỰ ĐỘNG"
-        btnStartStop?.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            setColor(Color.parseColor("#238636"))
+        if (::controlOverlay.isInitialized) {
+            controlOverlay.setRunningState(false)
         }
         updateStatus(reason)
     }
 
-    @SuppressLint("SetTextI18n")
     fun refreshUiFromConfig() {
-        btnTargetLevel?.text = "🎯 Đích dừng: +${config.targetLevel}"
-        btnFodderCount?.text = config.getGaugeModeLabel()
-        btnMaxBp?.text = "💰 Giá phôi <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}"
-        btnOvrDelta?.text = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}"
-        btnAutoBuy?.text = "🛒 Tự mua: ${config.getAutoBuyShortLabel()}"
-        btnAutoBuy?.background = GradientDrawable().apply {
-            cornerRadius = dp(14).toFloat()
-            setColor(Color.parseColor(getAutoBuyButtonColor(config.autoBuyMode)))
+        if (::controlOverlay.isInitialized) {
+            controlOverlay.refreshFromConfig()
         }
-        updateStatus(
-            "Đích: +${config.targetLevel} | ${config.getGaugeModeLabel()} | Phôi: ${config.getFodderOvrPresetLabel()} (<= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})"
-        )
     }
 
     private fun updateStatus(msg: String) {
         android.util.Log.i("FCO_STATUS", msg)
-        statusText?.post {
-            statusText?.text = msg
+        if (::controlOverlay.isInitialized) {
+            controlOverlay.updateStatus(msg)
         }
     }
 
     private suspend fun takeScreenBitmapSafely(): Bitmap? {
         calibrationOverlay.setTemporarilyHidden(true)
-        floatingRoot?.visibility = View.INVISIBLE
+        controlOverlay.setTemporarilyHidden(true)
         try {
             delay(120L)
             repeat(2) {
@@ -1598,7 +1054,7 @@ class AutoUpgradeService : AccessibilityService() {
             }
             return null
         } finally {
-            floatingRoot?.visibility = View.VISIBLE
+            controlOverlay.setTemporarilyHidden(false)
             calibrationOverlay.setTemporarilyHidden(false)
         }
     }
@@ -1614,6 +1070,7 @@ class AutoUpgradeService : AccessibilityService() {
                     val colorSpace = screenshotResult.colorSpace
                     val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
                     val softCopy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                    hwBitmap?.recycle()
                     hwBuffer.close()
                     if (cont.isActive) cont.resume(softCopy)
                 }
@@ -1657,6 +1114,28 @@ class AutoUpgradeService : AccessibilityService() {
         )
         if (!dispatched && cont.isActive) {
             cont.resume(false)
+        }
+    }
+
+    private suspend fun checkAndUnlockGameBoosterIfNeeded(screenW: Int, screenH: Int) {
+        val shot = takeScreenBitmapSafely() ?: return
+        val text = fodderScanner.readScreenText(shot).lowercase()
+        if ("keo bieu tuong" in text || "mo khoa" in text || "khoa de mo" in text) {
+            android.util.Log.i("FCO_BUY", "Game Booster touch protection detected -> Swiping to unlock...")
+            val path = Path().apply {
+                moveTo(0.50f * screenW, 0.50f * screenH)
+                lineTo(0.85f * screenW, 0.50f * screenH)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
+                .build()
+            suspendCancellableCoroutine<Unit> { cont ->
+                dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) { cont.resume(Unit) }
+                    override fun onCancelled(gestureDescription: GestureDescription?) { cont.resume(Unit) }
+                }, null)
+            }
+            delay(500L)
         }
     }
 
@@ -1736,10 +1215,14 @@ class AutoUpgradeService : AccessibilityService() {
     }
 
     private fun notifyGoalOrAlert(isGoal: Boolean) {
-        runCatching {
-            val toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-            val tone = if (isGoal) ToneGenerator.TONE_PROP_PROMPT else ToneGenerator.TONE_SUP_ERROR
-            toneGen.startTone(tone, 600)
+        serviceScope.launch(Dispatchers.Default) {
+            runCatching {
+                val toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
+                val tone = if (isGoal) ToneGenerator.TONE_PROP_PROMPT else ToneGenerator.TONE_SUP_ERROR
+                toneGen.startTone(tone, 600)
+                delay(650L)
+                toneGen.release()
+            }
         }
         runCatching {
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1760,19 +1243,19 @@ class AutoUpgradeService : AccessibilityService() {
 
     fun hideOverlay() {
         stopAutoUpgrade("Đã tắt menu nổi")
-        floatingRoot?.visibility = View.GONE
+        if (::controlOverlay.isInitialized) {
+            controlOverlay.hideByUser()
+        }
     }
 
     fun showOverlay() {
-        if (floatingRoot == null) {
-            createFloatingControlPanel()
-        } else {
-            floatingRoot?.visibility = View.VISIBLE
+        if (::controlOverlay.isInitialized) {
+            controlOverlay.showByUser()
         }
     }
 
     fun isOverlayVisible(): Boolean {
-        return floatingRoot != null && floatingRoot?.visibility == View.VISIBLE
+        return ::controlOverlay.isInitialized && controlOverlay.isVisible()
     }
 
     companion object {
