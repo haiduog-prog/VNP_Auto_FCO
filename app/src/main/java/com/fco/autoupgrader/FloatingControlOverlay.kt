@@ -7,12 +7,16 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -402,18 +406,7 @@ class FloatingControlOverlay(
             textSizeSp = 11.5f,
             marginEndDp = 0
         ) {
-            val presets = UpgradeConfig.FODDER_DELTA_PRESETS
-            val curDelta = config.maxFodderOvrDelta
-            val curIdx = presets.indexOfFirst { it == curDelta }.let { if (it < 0) 2 else it }
-            val nextDelta = presets[(curIdx + 1) % presets.size]
-            config.maxFodderOvrDelta = nextDelta
-            config.customMaxFodderOvr = 0
-            val cardOvr = getLastDetectedOvr()
-            val label = config.getFodderCeilingLabel(cardOvr)
-            (it as Button).text = "🛡️ $label"
-            val maxO = config.getMaxFodderOvr(cardOvr)
-            val desc = if (cardOvr >= 50) "Trần OVR $maxO (Thẻ $cardOvr + $nextDelta)" else "Trần phôi: Thẻ +$nextDelta"
-            updateStatus("$desc\n(Nếu OVR thẻ hết hàng, bot tự tăng dần OVR lên $maxO để mua & chọn phôi)")
+            showCeilingInputDialog()
         }
         btnOvrDelta = ovrDeltaBtn
 
@@ -731,14 +724,222 @@ class FloatingControlOverlay(
         }
     }
 
+    private var inputDialogView: View? = null
+
+    @SuppressLint("SetTextI18n")
+    fun showCeilingInputDialog() {
+        if (inputDialogView != null) return
+
+        val (screenW, _) = getScreenSize()
+        val dialogWidth = (screenW * 0.82f).roundToInt().coerceAtMost(dp(360))
+
+        val params = WindowManager.LayoutParams(
+            dialogWidth,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_DIM_BEHIND,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            dimAmount = 0.55f
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(75)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+        }
+
+        val currentCardOvr = getLastDetectedOvr()
+
+        val dialogContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#F5161B22"))
+                setStroke(dp(2), Color.parseColor("#388BFD"))
+            }
+        }
+
+        val title = TextView(context).apply {
+            text = "🛡️ Nhập Mức Trần OVR Phôi"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(6))
+        }
+
+        val cardDesc = if (currentCardOvr >= 50) "Thẻ đang đập OVR: $currentCardOvr\n" else ""
+        val helper = TextView(context).apply {
+            text = "${cardDesc}Nhập chỉ số OVR tối đa cho phép dùng (ví dụ: 110, 112, 115) hoặc số chênh lệch +N (ví dụ: 2)."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#8B949E"))
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(1).toFloat(), 1.05f)
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val inputField = EditText(context).apply {
+            val curCeiling = config.getMaxFodderOvr(currentCardOvr)
+            setText(if (curCeiling > 0) curCeiling.toString() else "110")
+            textSize = 22f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#58A6FF"))
+            gravity = Gravity.CENTER
+            inputType = InputType.TYPE_CLASS_NUMBER
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSelectAllOnFocus(true)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#0D1117"))
+                setStroke(dp(1.5f.roundToInt()), Color.parseColor("#58A6FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        // Dải nút chọn nhanh (Quick chips)
+        val chipScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        val chipRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val baseOvr = if (currentCardOvr >= 50) currentCardOvr else 108
+        val quickList = listOf(baseOvr, baseOvr + 1, baseOvr + 2, baseOvr + 3, baseOvr + 4, 110, 112, 115).distinct()
+        for (v in quickList) {
+            val chip = TextView(context).apply {
+                isClickable = true
+                isFocusable = false
+                text = if (v == baseOvr) "$v (+0)" else if (v <= baseOvr + 5) "$v (+${v - baseOvr})" else "$v"
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#58A6FF"))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(Color.parseColor("#21262D"))
+                    setStroke(dp(1), Color.parseColor("#30363D"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(6)
+                }
+                setOnClickListener {
+                    inputField.setText(v.toString())
+                    inputField.setSelection(inputField.text.length)
+                }
+            }
+            chipRow.addView(chip)
+        }
+        chipScroll.addView(chipRow)
+
+        // Hàng nút [Hủy] và [Lưu & Áp Dụng]
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38)
+            )
+        }
+
+        val btnCancel = Button(context).apply {
+            text = "Hủy"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            isAllCaps = false
+            background = createRoundedBg("#30363D", 10)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener {
+                dismissCeilingInputDialog()
+            }
+        }
+
+        val btnConfirm = Button(context).apply {
+            text = "Lưu & Áp Dụng"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            isAllCaps = false
+            background = createRoundedBg("#238636", 10)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.4f)
+            setOnClickListener {
+                val textVal = inputField.text.toString()
+                val (ok, msg) = config.setCeilingFromInput(textVal, getLastDetectedOvr())
+                if (ok) {
+                    val cardOvr = getLastDetectedOvr()
+                    btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(cardOvr)}"
+                    updateStatus(msg)
+                    dismissCeilingInputDialog()
+                    refreshFromConfig()
+                } else {
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        inputField.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_GO) {
+                btnConfirm.performClick()
+                true
+            } else false
+        }
+
+        btnRow.addView(btnCancel)
+        btnRow.addView(btnConfirm)
+
+        dialogContainer.addView(title)
+        dialogContainer.addView(helper)
+        dialogContainer.addView(inputField)
+        dialogContainer.addView(chipScroll)
+        dialogContainer.addView(btnRow)
+
+        runCatching {
+            windowManager.addView(dialogContainer, params)
+            inputDialogView = dialogContainer
+            inputField.requestFocus()
+            inputField.postDelayed({
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
+            }, 120L)
+        }
+    }
+
+    fun dismissCeilingInputDialog() {
+        inputDialogView?.let { view ->
+            runCatching {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(view.windowToken, 0)
+                windowManager.removeView(view)
+            }
+        }
+        inputDialogView = null
+    }
+
     /** Ẩn tạm thời khi chụp màn hình nhưng không bật lại nếu người dùng đã chủ động đóng menu. */
     fun setTemporarilyHidden(hidden: Boolean) {
         if (isHiddenByUser) return
         floatingRoot?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        inputDialogView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
     }
 
     fun hideByUser() {
         isHiddenByUser = true
+        dismissCeilingInputDialog()
         floatingRoot?.visibility = View.GONE
     }
 
@@ -756,6 +957,7 @@ class FloatingControlOverlay(
     }
 
     fun destroy() {
+        dismissCeilingInputDialog()
         floatingRoot?.let {
             runCatching { windowManager.removeView(it) }
         }

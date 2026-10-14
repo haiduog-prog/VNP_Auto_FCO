@@ -62,20 +62,39 @@ class UpgradeConfig(private val context: Context) {
         set(value) = prefs.edit().putInt("custom_max_fodder_ovr", value.coerceIn(0, 140)).apply()
 
     fun getMaxFodderOvr(targetCardOvr: Int): Int {
-        if (customMaxFodderOvr in 50..140 && customMaxFodderOvr >= targetCardOvr) {
-            return customMaxFodderOvr
+        if (customMaxFodderOvr in 50..140) {
+            return if (targetCardOvr >= 50) maxOf(targetCardOvr, customMaxFodderOvr) else customMaxFodderOvr
         }
         return if (targetCardOvr >= 50) targetCardOvr + maxFodderOvrDelta else 0
     }
 
     fun getFodderCeilingLabel(targetCardOvr: Int): String {
-        return if (customMaxFodderOvr > 0) {
-            "Trần: OVR $customMaxFodderOvr"
+        return if (customMaxFodderOvr in 50..140) {
+            "Trần: $customMaxFodderOvr"
         } else if (targetCardOvr >= 50) {
             val maxOvr = targetCardOvr + maxFodderOvrDelta
             "Trần: $maxOvr (+${maxFodderOvrDelta})"
         } else {
             "Trần: Thẻ +$maxFodderOvrDelta"
+        }
+    }
+
+    fun setCeilingFromInput(input: String, currentCardOvr: Int): Pair<Boolean, String> {
+        val trimmed = input.trim()
+        val num = trimmed.toIntOrNull() ?: return Pair(false, "Vui lòng nhập số hợp lệ")
+        return when {
+            num in 0..20 -> {
+                maxFodderOvrDelta = num
+                customMaxFodderOvr = 0
+                val target = if (currentCardOvr >= 50) currentCardOvr + num else 0
+                val desc = if (target > 0) "Thẻ +$num (OVR tối đa $target)" else "Thẻ +$num"
+                Pair(true, "Đã đặt mức trần phôi: $desc")
+            }
+            num in 50..140 -> {
+                customMaxFodderOvr = num
+                Pair(true, "Đã đặt mức trần phôi: OVR $num")
+            }
+            else -> Pair(false, "OVR trần phải từ 50 đến 140 (hoặc 0..20 cho Thẻ +N)")
         }
     }
 
