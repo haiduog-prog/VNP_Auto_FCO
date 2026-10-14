@@ -1,6 +1,8 @@
 package com.fco.autoupgrader
 
+import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Số phôi dự kiến cho một lượt mua/chọn; thanh thực tế vẫn phải được kiểm tra sau khi chọn. */
 object FodderBatchPlanner {
@@ -22,5 +24,26 @@ object FodderBatchPlanner {
         }
 
         return neededCount.coerceIn(0, emptySlots)
+    }
+
+    /**
+     * Tính toán số lượng phôi cần mua khi dùng phôi có OVR cao hơn thẻ chính:
+     * - Thẻ có OVR = baseOvr: 1 thẻ = 1 vạch exp (20%).
+     * - Thẻ có OVR = baseOvr + 1: 1 thẻ = ~1.4 - 1.5 vạch exp.
+     * - Thẻ có OVR >= baseOvr + 2: 1 thẻ = ~1.8 - 2.0 vạch exp trở lên.
+     */
+    fun calculateNeededCountForOvr(
+        missingBars: Int,
+        emptySlots: Int,
+        baseOvr: Int,
+        fodderOvr: Int
+    ): Int {
+        val delta = fodderOvr - baseOvr
+        val needed = when {
+            delta <= 0 -> missingBars
+            delta == 1 -> ceil(missingBars / 1.4).roundToInt().coerceAtLeast(1)
+            else -> ceil(missingBars / 1.8).roundToInt().coerceAtLeast(1)
+        }
+        return needed.coerceIn(1, emptySlots.coerceAtLeast(1))
     }
 }

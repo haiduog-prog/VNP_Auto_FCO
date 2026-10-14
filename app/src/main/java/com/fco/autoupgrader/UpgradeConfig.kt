@@ -51,41 +51,48 @@ class UpgradeConfig(private val context: Context) {
         get() = prefs.getBoolean("require_full_gauge", true)
         set(value) = prefs.edit().putBoolean("require_full_gauge", value).apply()
 
-    // Chế độ OVR phôi mục tiêu (Mặc định 0: Lọc theo OVR - mỗi con 1 vạch exp OVR bằng thẻ chính)
+    // Trần OVR phôi: Chênh lệch OVR tối đa so với thẻ đang đập (Mặc định +2: ví dụ thẻ 108 -> phôi tối đa 110)
+    var maxFodderOvrDelta: Int
+        get() = prefs.getInt("max_fodder_ovr_delta", 2).coerceIn(0, 10)
+        set(value) = prefs.edit().putInt("max_fodder_ovr_delta", value.coerceIn(0, 10)).apply()
+
+    // OVR phôi tối đa cố định (nếu muốn đặt cứng ví dụ 110, 0 = dùng theo delta)
+    var customMaxFodderOvr: Int
+        get() = prefs.getInt("custom_max_fodder_ovr", 0).coerceIn(0, 140)
+        set(value) = prefs.edit().putInt("custom_max_fodder_ovr", value.coerceIn(0, 140)).apply()
+
+    fun getMaxFodderOvr(targetCardOvr: Int): Int {
+        if (customMaxFodderOvr in 50..140 && customMaxFodderOvr >= targetCardOvr) {
+            return customMaxFodderOvr
+        }
+        return if (targetCardOvr >= 50) targetCardOvr + maxFodderOvrDelta else 0
+    }
+
+    fun getFodderCeilingLabel(targetCardOvr: Int): String {
+        return if (customMaxFodderOvr > 0) {
+            "Trần: OVR $customMaxFodderOvr"
+        } else if (targetCardOvr >= 50) {
+            val maxOvr = targetCardOvr + maxFodderOvrDelta
+            "Trần: $maxOvr (+${maxFodderOvrDelta})"
+        } else {
+            "Trần: Thẻ +$maxFodderOvrDelta"
+        }
+    }
+
+    // Chế độ OVR phôi mục tiêu
     var fodderOvrPresetIndex: Int
         get() = prefs.getInt("fodder_ovr_preset_idx", STRATEGY_5_BARS_EXACT).coerceIn(0, 8)
         set(value) = prefs.edit().putInt("fodder_ovr_preset_idx", value.coerceIn(0, 8)).apply()
 
     fun getFodderOvrPresetLabel(): String {
-        return when (fodderOvrPresetIndex) {
-            STRATEGY_5_BARS_EXACT -> "🎯 Lọc theo OVR (OVR = Thẻ)"
-            STRATEGY_5_BARS_BALANCED -> "⚖️ Lọc theo OVR (OVR ±1)"
-            STRATEGY_HIGH_3_BARS -> "🔥 OVR cao (+2..+4)"
-            STRATEGY_FIXED_113_115 -> "🛡️ OVR 113~115"
-            STRATEGY_FIXED_110_112 -> "🛡️ OVR 110~112"
-            STRATEGY_FIXED_106_108 -> "🛡️ OVR 106~108"
-            STRATEGY_SUPER_PLUS_8 -> "💎 OVR cao (+8)"
-            STRATEGY_DELTA_PM2 -> "🛡️ OVR ±2"
-            STRATEGY_DELTA_PM5 -> "🛡️ OVR ±5"
-            else -> "🎯 Lọc theo OVR"
-        }
+        return getFodderCeilingLabel(0)
     }
 
     fun getMinMaxOvrForTarget(targetCardOvr: Int): Pair<Int, Int> {
         if (targetCardOvr < 50) return 0 to 0 // Chưa đọc OVR: không tự gán giá trị để chọn/mua phôi.
         val baseOvr = targetCardOvr
-        return when (fodderOvrPresetIndex) {
-            STRATEGY_5_BARS_EXACT -> Pair(baseOvr, baseOvr)
-            STRATEGY_5_BARS_BALANCED -> Pair((baseOvr - 1).coerceAtLeast(40), baseOvr + 1)
-            STRATEGY_HIGH_3_BARS -> Pair(baseOvr + 2, baseOvr + 4)
-            STRATEGY_FIXED_113_115 -> Pair(113, 115)
-            STRATEGY_FIXED_110_112 -> Pair(110, 112)
-            STRATEGY_FIXED_106_108 -> Pair(106, 108)
-            STRATEGY_SUPER_PLUS_8 -> Pair(baseOvr + 7, baseOvr + 9)
-            STRATEGY_DELTA_PM2 -> Pair((baseOvr - 2).coerceAtLeast(40), baseOvr + 2)
-            STRATEGY_DELTA_PM5 -> Pair((baseOvr - 5).coerceAtLeast(40), baseOvr + 5)
-            else -> Pair(baseOvr, baseOvr)
-        }
+        val maxOvr = getMaxFodderOvr(baseOvr)
+        return Pair(baseOvr, maxOvr)
     }
 
     fun getGaugeModeLabel(): String {
@@ -251,5 +258,6 @@ class UpgradeConfig(private val context: Context) {
 
         val TARGET_LEVEL_PRESETS = intArrayOf(2, 3, 4, 5, 6, 7, 8)
         val OVR_DELTA_PRESETS = intArrayOf(0, 2, 5, 8, 10, 12, 15)
+        val FODDER_DELTA_PRESETS = intArrayOf(0, 1, 2, 3, 4, 5)
     }
 }

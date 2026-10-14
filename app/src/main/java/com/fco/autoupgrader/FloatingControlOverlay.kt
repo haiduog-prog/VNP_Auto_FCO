@@ -238,7 +238,7 @@ class FloatingControlOverlay(
         roiPreviewImage = previewImg
 
         val tvStatus = TextView(context).apply {
-            text = "Sẵn sàng! ${config.getGaugeModeLabel()} | ${config.getFodderOvrPresetLabel()}"
+            text = "Sẵn sàng! ${config.getGaugeModeLabel()} | ${config.getFodderCeilingLabel(getLastDetectedOvr())}"
             textSize = 10.5f
             setTextColor(Color.WHITE)
             maxLines = 2
@@ -396,16 +396,24 @@ class FloatingControlOverlay(
         btnMaxBp = maxBpBtn
 
         val ovrDeltaBtn = makeLargeGridButton(
-            textStr = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}",
+            textStr = "🛡️ ${config.getFodderCeilingLabel(getLastDetectedOvr())}",
             bgHex = "#2EA043",
             heightDp = 33,
             textSizeSp = 11.5f,
             marginEndDp = 0
         ) {
-            config.fodderOvrPresetIndex = (config.fodderOvrPresetIndex + 1) % UpgradeConfig.FODDER_STRATEGIES.size
-            (it as Button).text = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}"
-            val (minO, maxO) = config.getMinMaxOvrForTarget(getLastDetectedOvr())
-            updateStatus("Lọc OVR phôi: ${config.getFodderOvrPresetLabel()} ($minO..$maxO OVR)")
+            val presets = UpgradeConfig.FODDER_DELTA_PRESETS
+            val curDelta = config.maxFodderOvrDelta
+            val curIdx = presets.indexOfFirst { it == curDelta }.let { if (it < 0) 2 else it }
+            val nextDelta = presets[(curIdx + 1) % presets.size]
+            config.maxFodderOvrDelta = nextDelta
+            config.customMaxFodderOvr = 0
+            val cardOvr = getLastDetectedOvr()
+            val label = config.getFodderCeilingLabel(cardOvr)
+            (it as Button).text = "🛡️ $label"
+            val maxO = config.getMaxFodderOvr(cardOvr)
+            val desc = if (cardOvr >= 50) "Trần OVR $maxO (Thẻ $cardOvr + $nextDelta)" else "Trần phôi: Thẻ +$nextDelta"
+            updateStatus("$desc\n(Nếu OVR thẻ hết hàng, bot tự tăng dần OVR lên $maxO để mua & chọn phôi)")
         }
         btnOvrDelta = ovrDeltaBtn
 
@@ -712,11 +720,13 @@ class FloatingControlOverlay(
             btnTargetLevel?.text = "🎯 Đích dừng: +${config.targetLevel}"
             btnFodderCount?.text = config.getGaugeModeLabel()
             btnMaxBp?.text = "💰 Giá phôi <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}"
-            btnOvrDelta?.text = "🛡️ Phôi: ${config.getFodderOvrPresetLabel()}"
+            btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(getLastDetectedOvr())}"
             btnAutoBuy?.text = "🛒 Tự mua: ${config.getAutoBuyShortLabel()}"
             btnAutoBuy?.background = createRoundedBg(getAutoBuyButtonColor(config.autoBuyMode), 10)
+            val cardOvr = getLastDetectedOvr()
+            val phoiLabel = if (cardOvr >= 50) "$cardOvr..${config.getMaxFodderOvr(cardOvr)}" else config.getFodderCeilingLabel(0)
             updateStatus(
-                "Đích: +${config.targetLevel} | ${config.getGaugeModeLabel()} | Phôi: ${config.getFodderOvrPresetLabel()} (<= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})"
+                "Đích: +${config.targetLevel} | ${config.getGaugeModeLabel()} | Phôi: $phoiLabel (<= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})"
             )
         }
     }
