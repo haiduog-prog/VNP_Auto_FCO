@@ -774,6 +774,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     if (!performHumanTap(row.checkboxPoint)) return selectedCount
                     delay(randomJitterDelay(360L))
                     val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
+                    // Kiểm tra an toàn kép: Thẻ được tích phải là thẻ xám cấp +1
+                    if (!fodderScanner.isRowBadgeLevel1Grey(after, screenW, row.rowCenterY)) {
+                        android.util.Log.e("FCO_FODDER", "CẢNH BÁO AN TOÀN: Dòng tại y=${row.rowCenterY} sau khi tích không phải phôi +1 xám! Huỷ tích ngay!")
+                        performHumanTap(row.checkboxPoint)
+                        delay(400L)
+                        return selectedCount
+                    }
                     if (!fodderScanner.isRowAlreadyTicked(after, screenW, row.rowCenterY) &&
                         fodderScanner.countSlottedFodders(after) <= beforeCount
                     ) return selectedCount
@@ -804,7 +811,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (scrollAttempt <= maxScrolls) {
                     updateStatus("🔼 Danh sách đang ở OVR $minVis > $maxAllowedOvr -> Cuộn lên về OVR nhỏ hơn...")
                     performFodderListScrollUp(screenW, screenH)
-                    delay(randomJitterDelay(880L))
+                    delay(randomJitterDelay(1050L))
                 }
                 continue
             }
@@ -814,7 +821,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (scrollAttempt <= maxScrolls) {
                     updateStatus("🔽 Danh sách đang ở OVR $maxVis < $minAllowedOvr -> Cuộn xuống về OVR lớn hơn...")
                     performFodderListScrollDown(screenW, screenH)
-                    delay(randomJitterDelay(880L))
+                    delay(randomJitterDelay(1050L))
                 }
                 continue
             }
@@ -823,7 +830,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             if (scrollAttempt <= maxScrolls) {
                 updateStatus("🔎 Đã chọn $selectedCount/$neededFodder phôi. Cuộn tìm phôi ($scrollAttempt/$maxScrolls)...")
                 performFodderListScrollDown(screenW, screenH)
-                delay(randomJitterDelay(920L))
+                delay(randomJitterDelay(1050L))
             }
         }
         return selectedCount
@@ -1290,14 +1297,14 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 return@suspendCancellableCoroutine
             }
             val x = 0.50f * screenW
-            val startY = 0.84f * screenH
-            val endY = 0.56f * screenH
+            val startY = 0.77f * screenH
+            val endY = 0.58f * screenH
             val path = Path().apply {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 520L))
                 .build()
 
             val dispatched = dispatchGesture(
@@ -1325,14 +1332,14 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 return@suspendCancellableCoroutine
             }
             val x = 0.50f * screenW
-            val startY = 0.56f * screenH
-            val endY = 0.84f * screenH
+            val startY = 0.58f * screenH
+            val endY = 0.77f * screenH
             val path = Path().apply {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 520L))
                 .build()
 
             val dispatched = dispatchGesture(

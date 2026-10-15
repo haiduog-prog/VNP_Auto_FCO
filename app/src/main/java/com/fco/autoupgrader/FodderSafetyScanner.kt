@@ -265,9 +265,10 @@ class FodderSafetyScanner(context: Context) {
                 continue
             }
 
-            // Kiểm tra 2: Giới hạn Giá BP tối đa
-            if (bpVal > maxBpAllowed) {
-                rejectedReasons.add("OVR $ovrVal($rowPriceRaw>${formatBpShort(maxBpAllowed)})")
+            // Kiểm tra 2: Giới hạn Giá BP tối đa (cho phép dung sai 10% hoặc tối thiểu 200.000 BP cho biến động giá tham chiếu trong kho so với giá mua sàn)
+            val maxBpWithTolerance = maxOf((maxBpAllowed * 1.10).toLong(), maxBpAllowed + 200_000L)
+            if (bpVal > maxBpWithTolerance) {
+                rejectedReasons.add("OVR $ovrVal($rowPriceRaw>${formatBpShort(maxBpWithTolerance)})")
                 continue
             }
 
@@ -326,7 +327,7 @@ class FodderSafetyScanner(context: Context) {
      * Thẻ +1 có nền màu xám slate (R, G, B nằm trong khoảng 50..125 và độ lệch màu |R-B| <= 24).
      * Thẻ +2..+4 có màu đồng (R-B > 50), thẻ +5..+7 màu bạc sáng, thẻ +8 màu vàng.
      */
-    private fun isRowBadgeLevel1Grey(bitmap: Bitmap, screenW: Int, rowCenterY: Int): Boolean {
+    fun isRowBadgeLevel1Grey(bitmap: Bitmap, screenW: Int, rowCenterY: Int): Boolean {
         val baseSampleX = (0.640f * screenW).roundToInt().coerceIn(0, bitmap.width - 1)
         val sampleRadius = ((0.008f * bitmap.height).roundToInt()).coerceIn(12, 28)
         val dxOffsets = intArrayOf(-12, 0, 12)
