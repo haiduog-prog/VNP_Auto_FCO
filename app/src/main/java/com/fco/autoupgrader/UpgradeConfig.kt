@@ -53,8 +53,8 @@ class UpgradeConfig(private val context: Context) {
 
     // Trần OVR phôi: Chênh lệch OVR tối đa so với thẻ đang đập (Mặc định +2: ví dụ thẻ 108 -> phôi tối đa 110)
     var maxFodderOvrDelta: Int
-        get() = prefs.getInt("max_fodder_ovr_delta", 2).coerceIn(0, 10)
-        set(value) = prefs.edit().putInt("max_fodder_ovr_delta", value.coerceIn(0, 10)).apply()
+        get() = prefs.getInt("max_fodder_ovr_delta", 2).coerceIn(0, 20)
+        set(value) = prefs.edit().putInt("max_fodder_ovr_delta", value.coerceIn(0, 20)).apply()
 
     // OVR phôi tối đa cố định (nếu muốn đặt cứng ví dụ 110, 0 = dùng theo delta)
     var customMaxFodderOvr: Int
@@ -66,6 +66,16 @@ class UpgradeConfig(private val context: Context) {
             return if (targetCardOvr >= 50) maxOf(targetCardOvr, customMaxFodderOvr) else customMaxFodderOvr
         }
         return if (targetCardOvr >= 50) targetCardOvr + maxFodderOvrDelta else 0
+    }
+
+    fun incrementCeilingByOne(currentCardOvr: Int): Int {
+        if (customMaxFodderOvr in 50..140) {
+            val currentMax = getMaxFodderOvr(currentCardOvr)
+            customMaxFodderOvr = (currentMax + 1).coerceAtMost(140)
+        } else {
+            maxFodderOvrDelta = (maxFodderOvrDelta + 1).coerceAtMost(20)
+        }
+        return getMaxFodderOvr(currentCardOvr)
     }
 
     fun getFodderCeilingLabel(targetCardOvr: Int): String {

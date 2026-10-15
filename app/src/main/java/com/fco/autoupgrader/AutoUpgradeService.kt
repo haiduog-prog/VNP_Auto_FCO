@@ -64,6 +64,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 "test_fill" -> testFillFodder()
                 "hide", "close" -> hideOverlay()
                 "show" -> showOverlay()
+                "set_ceiling" -> {
+                    val input = intent.getStringExtra("val") ?: ""
+                    config.setCeilingFromInput(input, lastDetectedCardOvr)
+                    refreshUiFromConfig()
+                }
             }
         }
     }
@@ -616,7 +621,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         fodderReady(shot)
     )
 
-    private suspend fun fillFodderUntilReady(w: Int, h: Int, minOvr: Int, maxOvr: Int): Boolean {
+    private suspend fun fillFodderUntilReady(w: Int, h: Int, minOvr: Int, initialMaxOvr: Int): Boolean {
         lastBuyFailure = null
         repeat(6) {
             if (!fodderWorkActive()) return false
@@ -656,14 +661,16 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             val needed = neededFodderBatch(owned)
             if (needed == 0) return false
 
+            val currentMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(initialMaxOvr)
             var totalSelected = 0
             if (config.autoBuyMode == UpgradeConfig.AUTO_BUY_ALWAYS) {
-                updateStatus("Mua luôn $needed phôi (OVR $minOvr..$maxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
-                if (!performBulkBuyFodder(w, h, needed, minOvr, maxOvr)) return false
+                updateStatus("Mua luôn $needed phôi (OVR $minOvr..$currentMaxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
+                if (!performBulkBuyFodder(w, h, needed, minOvr, currentMaxOvr)) return false
                 if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
-                totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, maxOvr, 5)
+                val updatedMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
+                totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 5)
             } else {
-                val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, maxOvr, 5)
+                val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 5)
                 totalSelected += fromStock
 
                 val currentOwned = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
@@ -671,11 +678,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
                 val stillNeeded = neededFodderBatch(currentOwned)
                 if (stillNeeded > 0 && config.autoBuyMode == UpgradeConfig.AUTO_BUY_WHEN_SHORT) {
-                    updateStatus("Còn thiếu: Tự mua $stillNeeded phôi (OVR $minOvr..$maxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
-                    if (!performBulkBuyFodder(w, h, stillNeeded, minOvr, maxOvr)) return false
+                    val maxBeforeBuy = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
+                    updateStatus("Còn thiếu: Tự mua $stillNeeded phôi (OVR $minOvr..$maxBeforeBuy, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
+                    if (!performBulkBuyFodder(w, h, stillNeeded, minOvr, maxBeforeBuy)) return false
                     delay(600L)
                     if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
-                    val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxOvr, 5)
+                    val maxAfterBuy = config.getMaxFodderOvr(minOvr).coerceAtLeast(maxBeforeBuy)
+                    val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxAfterBuy, 5)
                     totalSelected += fromBuy
                 }
             }
@@ -825,11 +834,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         screenH: Int,
         buyCount: Int,
         minOvr: Int,
-        maxOvr: Int
+        initialMaxOvr: Int
     ): Boolean {
         lastBuyFailure = null
         val desiredBp = config.maxFodderBp
-        if (minOvr !in 50..140 || maxOvr !in minOvr..140) return false
+        if (minOvr !in 50..140 || initialMaxOvr !in minOvr..140) return false
         var initialScreen = UpgradeScreen.UNKNOWN
         repeat(3) {
             if (initialScreen == UpgradeScreen.UNKNOWN) {
@@ -844,7 +853,9 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (initialScreen == UpgradeScreen.UNKNOWN) delay(400L)
             }
         }
-        android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, dải OVR cho phép $minOvr..$maxOvr, BP $desiredBp")
+        var currentMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(initialMaxOvr)
+        val maxAllowedCeiling = minOf(130, maxOf(currentMaxOvr + 6, minOvr + 10))
+        android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, dải OVR cho phép $minOvr..$currentMaxOvr (trần tối đa: $maxAllowedCeiling), BP $desiredBp")
         when (initialScreen) {
             UpgradeScreen.BUY_UNAVAILABLE -> {
                 performHumanTap(PointF(0.500f * screenW, 0.625f * screenH))
@@ -860,7 +871,16 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             else -> return false
         }
         var tab = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
-        if (!fodderScanner.isBulkBuyOneToDiamond(tab)) {
+        var isOneToDiamond = fodderScanner.isBulkBuyOneToDiamond(tab)
+        if (!isOneToDiamond) {
+            delay(500L)
+            val recheck = takeScreenBitmapSafely()
+            if (recheck != null && fodderScanner.isBulkBuyOneToDiamond(recheck)) {
+                tab = recheck
+                isOneToDiamond = true
+            }
+        }
+        if (!isOneToDiamond) {
             updateStatus("Đặt cấp mua: +1 đến kim cương...")
             for (x in floatArrayOf(0.935f, 0.720f)) {
                 if (!performHumanTap(PointF(x * screenW, 0.477f * screenH))) return false
@@ -886,8 +906,8 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         val decPoint = PointF(0.585f * screenW, 0.759f * screenH)
         val incPoint = PointF(0.913f * screenW, 0.759f * screenH)
 
-        // Vòng lặp leo thang OVR: bắt đầu từ OVR chuẩn (minOvr), nếu hết hàng sẽ tự nâng dần lên 109, 110 (maxOvr)
-        for (targetOvr in minOvr..maxOvr) {
+        var targetOvr = minOvr
+        while (targetOvr <= currentMaxOvr) {
             if (!fodderWorkActive() || !isGameForeground()) return false
 
             val neededCount = FodderBatchPlanner.calculateNeededCountForOvr(
@@ -928,16 +948,24 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             delay(400L)
 
             suspend fun verifiedForm(): Bitmap? {
-                val form = requireScreen(UpgradeScreen.BULK_BUY) ?: return null
-                val priceOk = fodderScanner.scanBulkBuyCurrentPrice(form) == budget
-                val ovrOk = fodderScanner.scanBulkBuyCurrentOvrRange(form) == (targetOvr to targetOvr)
-                val gradeOk = fodderScanner.isBulkBuyOneToDiamond(form)
-                val detectedQty = fodderScanner.scanBulkBuyQuantity(form)
-                val qtyOk = (detectedQty == null || detectedQty == neededCount)
-                return if (priceOk && ovrOk && gradeOk && qtyOk && config.maxFodderBp == desiredBp && !fodderReady(form)) form else null
+                for (retry in 1..3) {
+                    val form = requireScreen(UpgradeScreen.BULK_BUY)
+                    if (form != null) {
+                        val priceOk = fodderScanner.scanBulkBuyCurrentPrice(form) == budget
+                        val ovrOk = fodderScanner.scanBulkBuyCurrentOvrRange(form) == (targetOvr to targetOvr)
+                        val gradeOk = fodderScanner.isBulkBuyOneToDiamond(form)
+                        val detectedQty = fodderScanner.scanBulkBuyQuantity(form)
+                        val qtyOk = (detectedQty == null || detectedQty == neededCount)
+                        if (priceOk && ovrOk && gradeOk && qtyOk && config.maxFodderBp == desiredBp && !fodderReady(form)) {
+                            return form
+                        }
+                    }
+                    if (retry < 3) delay(600L)
+                }
+                return null
             }
 
-            val maxAttemptsThisOvr = if (targetOvr < maxOvr) 2 else 3
+            val maxAttemptsThisOvr = 3
             var boughtThisOvr = false
 
             for (attempt in 1..maxAttemptsThisOvr) {
@@ -948,7 +976,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 }
                 if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) {
                     if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) return false
-                    delay(1000L)
+                    delay(1200L)
                     form = verifiedForm() ?: return false
                 }
                 if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) return false
@@ -974,14 +1002,44 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         if (attempt < maxAttemptsThisOvr) {
                             updateStatus("🔄 Chưa có phôi OVR $targetOvr ($attempt/$maxAttemptsThisOvr). Bấm 'Tìm kiếm lại' & thử tiếp...")
                             performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
-                            delay(1200L)
-                        } else if (targetOvr < maxOvr) {
-                            updateStatus("⚠️ Chợ hết phôi OVR $targetOvr. Tự động nâng lên tìm OVR ${targetOvr + 1} (trần: $maxOvr)...")
-                            performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
-                            delay(800L)
+                            delay(1500L)
                         } else {
-                            lastBuyFailure = "Dừng: Đã thử tìm mua phôi từ OVR $minOvr đến $maxOvr nhưng chợ đều hết hàng giá ≤ ${FodderSafetyScanner.formatBpShort(desiredBp)}."
-                            updateStatus(lastBuyFailure!!)
+                            // Đã hết 3 lần thử ở OVR này
+                            if (targetOvr < currentMaxOvr) {
+                                updateStatus("⚠️ Chợ hết phôi OVR $targetOvr sau $maxAttemptsThisOvr lần. Tự động nâng lên tìm OVR ${targetOvr + 1} (trần: $currentMaxOvr)...")
+                                delay(400L)
+                            } else {
+                                // Đã thử 3 lần ở mức trần hiện tại -> tự động nâng trần OVR lên 1!
+                                if (currentMaxOvr < maxAllowedCeiling) {
+                                    val newCeiling = config.incrementCeilingByOne(minOvr)
+                                    currentMaxOvr = newCeiling
+                                    refreshUiFromConfig()
+                                    updateStatus("⚠️ Chợ hết phôi OVR $targetOvr sau $maxAttemptsThisOvr lần. Tự động nâng trần OVR phôi lên $newCeiling (cho cả kho & chợ)...")
+
+                                    // Kiểm tra kho phôi với mức trần mới trước khi mua trên chợ
+                                    if (performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) {
+                                        delay(1000L)
+                                        val ownedShot = requireScreen(UpgradeScreen.OWNED_FODDER)
+                                        if (ownedShot != null) {
+                                            val stillNeeded = neededFodderBatch(ownedShot)
+                                            if (stillNeeded > 0) {
+                                                selectSafeFodderInOwnedTab(screenW, screenH, stillNeeded, minOvr, currentMaxOvr, 3)
+                                                val afterCheck = requireScreen(UpgradeScreen.OWNED_FODDER)
+                                                if (afterCheck != null && (fodderReady(afterCheck) || fodderScanner.countEmptyFodderSlots(afterCheck) == 0)) {
+                                                    updateStatus("✅ Đã chọn đủ phôi từ kho sau khi nâng trần OVR lên $currentMaxOvr!")
+                                                    return true
+                                                }
+                                            }
+                                        }
+                                        // Nếu kho vẫn chưa đủ phôi -> chuyển lại tab Mua số lượng lớn để tiếp tục mua OVR mới
+                                        performHumanTap(PointF(0.792f * screenW, 0.405f * screenH))
+                                        delay(1100L)
+                                    }
+                                } else {
+                                    lastBuyFailure = "Dừng: Đã thử tìm mua phôi từ OVR $minOvr đến trần tối đa $currentMaxOvr nhưng chợ đều hết hàng giá ≤ ${FodderSafetyScanner.formatBpShort(desiredBp)}."
+                                    updateStatus(lastBuyFailure!!)
+                                }
+                            }
                         }
                         break
                     }
@@ -1007,6 +1065,10 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     break
                 }
             }
+            if (lastBuyFailure != null) {
+                return false
+            }
+            targetOvr++
         }
         return false
     }

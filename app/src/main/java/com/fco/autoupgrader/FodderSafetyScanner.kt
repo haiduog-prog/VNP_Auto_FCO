@@ -98,7 +98,7 @@ class FodderSafetyScanner(context: Context) {
             val b = template.getPixel(x, y)
             error += abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
         }
-        return error.toFloat() / (32 * 20 * 3 * 255) < .13f
+        return error.toFloat() / (32 * 20 * 3 * 255) < .22f
     }
 
     suspend fun isBulkBuyOneToDiamond(bitmap: Bitmap): Boolean =
