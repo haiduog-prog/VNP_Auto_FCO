@@ -65,13 +65,15 @@ class FodderSafetyScanner(context: Context) {
         return runOcr(padded)?.text.orEmpty().replace("LV", "").replace("I", "1").replace("l", "1")
     }
 
-    // Trên thẻ bên trái luôn là OVR hiện tại, nếu OCR không bắt được thì fallback sang phần chữ OVR bên phải.
+    // Trên thẻ bên trái luôn là OVR hiện tại của thẻ đang đập.
+    // Nếu OCR trên thẻ không bắt được, fallback sang đọc dòng OVR ở bảng thông số bên phải (bảng bên phải hiển thị target OVR kèm +1, nên cần trừ 1 để ra OVR hiện tại).
     suspend fun detectCurrentCardOvr(bitmap: Bitmap): Int? {
         val left = Regex("""\b([5-9]\d|1\d\d)\b""").find(
-            readRegion(bitmap, 0.080f, 0.224f, 0.170f, 0.250f)
+            readRegion(bitmap, 0.080f, 0.215f, 0.185f, 0.258f)
         )?.value?.toIntOrNull()
         if (left != null) return left
-        return detectTargetCardOvr(bitmap)
+        val targetOvr = detectTargetCardOvr(bitmap) ?: return null
+        return (targetOvr - 1).coerceAtLeast(50)
     }
 
     suspend fun scanBulkBuyQuantity(bitmap: Bitmap): Int? {

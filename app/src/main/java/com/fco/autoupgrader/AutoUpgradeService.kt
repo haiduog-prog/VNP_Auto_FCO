@@ -713,11 +713,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
                 val updatedMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
                 totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 5)
-            } else {
                 val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 5)
                 totalSelected += fromStock
 
-                val currentOwned = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
+                var currentShot = takeScreenBitmapSafely() ?: return false
+                var currentScreen = fodderScanner.detectScreen(currentShot)
+                if (currentScreen == UpgradeScreen.MAIN) {
+                    if (fodderReady(currentShot)) return true
+                    val emptySlots = fodderScanner.countEmptyFodderSlots(currentShot)
+                    val filled = 5 - emptySlots
+                    val slotXs = floatArrayOf(0.184f, 0.342f, 0.500f, 0.658f, 0.816f)
+                    if (filled in 0..4) {
+                        performHumanTap(PointF(slotXs[filled] * w, 0.678f * h))
+                        delay(900L)
+                    }
+                    currentShot = takeScreenBitmapSafely() ?: return false
+                    currentScreen = fodderScanner.detectScreen(currentShot)
+                }
+
+                val currentOwned = if (currentScreen == UpgradeScreen.OWNED_FODDER) currentShot else (requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false)
                 if (fodderReady(currentOwned)) return true
 
                 val stillNeeded = neededFodderBatch(currentOwned)
@@ -733,9 +747,17 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 }
             }
 
-            val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return false
-            if (fodderReady(after)) return true
-            if (totalSelected == 0 || fodderScanner.countSlottedFodders(after) <= before) return false
+            val afterShot = takeScreenBitmapSafely() ?: return false
+            val afterScreen = fodderScanner.detectScreen(afterShot)
+            if (fodderReady(afterShot)) return true
+            val afterOwned = if (afterScreen == UpgradeScreen.OWNED_FODDER) afterShot else requireScreen(UpgradeScreen.OWNED_FODDER)
+            if (afterOwned != null) {
+                if (fodderReady(afterOwned)) return true
+                if (totalSelected == 0 || fodderScanner.countSlottedFodders(afterOwned) <= before) return false
+            } else {
+                if (afterScreen == UpgradeScreen.MAIN && fodderReady(afterShot)) return true
+                return false
+            }
         }
         return false
     }
@@ -870,6 +892,16 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 continue
             }
 
+            // Nếu danh sách đã sắp xếp tăng dần OVR ▲ và tầm nhìn hiện tại đã bao quát qua dải OVR hợp lệ
+            // (có thẻ <= minAllowedOvr ở phía trên và thẻ >= maxAllowedOvr ở phía dưới), mà không còn thẻ an toàn nào chưa chọn
+            // -> Kho đã hết sạch phôi trong dải này, thoát sớm để sang chợ mua thay vì cuộn vô ích.
+            if (!scanReport.isDescendingOrder && minVis != null && maxVis != null &&
+                minVis <= minAllowedOvr && maxVis >= maxAllowedOvr && scanReport.safeRows.isEmpty()
+            ) {
+                updateStatus("📦 Kho đã hết phôi trong dải OVR $minAllowedOvr..$maxAllowedOvr.")
+                break
+            }
+
             scrollAttempt++
             if (scrollAttempt <= maxScrolls) {
                 updateStatus("🔎 Đã chọn $selectedCount/$neededFodder phôi. Cuộn tìm phôi ($scrollAttempt/$maxScrolls)...")
@@ -891,12 +923,14 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         val desiredBp = config.maxFodderBp
         if (minOvr !in 50..140 || initialMaxOvr !in minOvr..140) return false
         var initialScreen = UpgradeScreen.UNKNOWN
+        var initialShot: Bitmap? = null
         repeat(3) {
             if (initialScreen == UpgradeScreen.UNKNOWN) {
-                val initialShot = takeScreenBitmapSafely() ?: return false
-                initialScreen = fodderScanner.detectScreen(initialShot)
-                if (initialScreen in setOf(UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY) &&
-                    (fodderReady(initialShot) || fodderScanner.countEmptyFodderSlots(initialShot) < 1)
+                val shot = takeScreenBitmapSafely() ?: return false
+                initialShot = shot
+                initialScreen = fodderScanner.detectScreen(shot)
+                if (initialScreen in setOf(UpgradeScreen.MAIN, UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY) &&
+                    (fodderReady(shot) || fodderScanner.countEmptyFodderSlots(shot) < 1)
                 ) {
                     updateStatus("Không mua thêm: Đã đủ thanh/phôi hoặc không đủ ô trống.")
                     return false
@@ -904,10 +938,22 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (initialScreen == UpgradeScreen.UNKNOWN) delay(400L)
             }
         }
+        val firstShot = initialShot ?: return false
         var currentMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(initialMaxOvr)
         val maxAllowedCeiling = minOf(130, maxOf(currentMaxOvr + 6, minOvr + 10))
         android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, dải OVR cho phép $minOvr..$currentMaxOvr (trần tối đa: $maxAllowedCeiling), BP $desiredBp")
         when (initialScreen) {
+            UpgradeScreen.MAIN -> {
+                val emptySlots = fodderScanner.countEmptyFodderSlots(firstShot)
+                val filled = 5 - emptySlots
+                val slotXs = floatArrayOf(0.184f, 0.342f, 0.500f, 0.658f, 0.816f)
+                if (filled in 0..4) {
+                    if (!performHumanTap(PointF(slotXs[filled] * screenW, 0.678f * screenH))) return false
+                    delay(900L)
+                }
+                if (!performHumanTap(PointF(0.792f * screenW, 0.405f * screenH))) return false
+                delay(1100L)
+            }
             UpgradeScreen.BUY_UNAVAILABLE -> {
                 performHumanTap(PointF(0.500f * screenW, 0.625f * screenH))
                 delay(800L)

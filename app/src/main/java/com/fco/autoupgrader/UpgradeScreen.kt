@@ -22,7 +22,7 @@ enum class UpgradeScreen {
                 "cham de thoat" in text && "thanh cong" in text -> SUCCESS
                 "xac nhan nang cap" in text -> UPGRADE_CONFIRM
                 "gia toi da moi muc" in text && "so luong" in text -> BULK_BUY
-                "choncauthulamnguyenlieu" in compact && "khoa" in text -> OWNED_FODDER
+                ("choncauthulamnguyenlieu" in compact || "lamnguyenlieu" in compact) -> OWNED_FODDER
                 "xac nhan" in text -> UNKNOWN // Popup chưa có mẫu không được lẫn với nền phía sau.
                 ("cap the" in text || "chisoan" in compact || "daotaocauthu" in compact || "thulai" in compact) && "ovr" in text && ("tang ti le" in text || "tang ty le" in text || "tangtile" in compact || "tangtyle" in compact || "xac suat" in text || "xacsuat" in compact || "bao ve" in text || "baove" in compact) -> MAIN
                 else -> UNKNOWN
