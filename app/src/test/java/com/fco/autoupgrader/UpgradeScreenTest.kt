@@ -21,6 +21,8 @@ class UpgradeScreenTest {
         assertEquals(UpgradeScreen.BUY_UNAVAILABLE, UpgradeScreen.fromText("Mua thất bại Không có cầu thủ nào đáp ứng điều kiện hiện tại Giá tối đa mỗi mục Số lượng Xác nhận"))
         assertEquals(UpgradeScreen.BUY_CONFIRM, UpgradeScreen.fromText("XÁC NHẬN MUA SỐ LƯỢNG LỚN Giá tối đa mỗi mục Số lượng"))
         assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("KẾT QUẢ MUA SỐ LƯỢNG LỚN Xác nhận"))
+        assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("SỐ LƯỢNG LỚN Tổng số tiền chiêu mộ 26.22M Đã chiêu mộ thành công tổng cộng 5 cầu thủ. Xác nhận"))
+        assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("Đã chiêu mộ thành công tổng cộng 5 cầu thủ. Xác nhận"))
         assertEquals(UpgradeScreen.UPGRADE_CONFIRM, UpgradeScreen.fromText("Xác nhận nâng cấp Cấp thẻ OVR Tăng tỉ lệ nâng cấp"))
     }
     @Test fun unsupportedScreensStayUnknown() {

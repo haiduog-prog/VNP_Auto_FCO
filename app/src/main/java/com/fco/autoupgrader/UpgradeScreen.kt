@@ -14,12 +14,12 @@ enum class UpgradeScreen {
             val compact = text.replace(" ", "") // OCR có thể ghép "thủlàm" hoặc tách từ.
             return when {
                 ("muathatbai" in compact || "thatbai" in compact) && ("khongcocauthu" in compact || "dieukienhientai" in compact) -> BUY_UNAVAILABLE
-                "ket qua mua so luong lon" in text -> BUY_RESULT
+                "ket qua mua so luong lon" in text || "chieu mo thanh cong" in text || "tong so tien chieu mo" in text || "chieumo" in compact -> BUY_RESULT
                 "xac nhan mua so luong lon" in text -> BUY_CONFIRM
-                "nangcapthatbai" in compact || ("thatbai" in compact && "mua" !in compact && "khongcocauthu" !in compact) -> FAILURE
+                "nangcapthatbai" in compact || ("thatbai" in compact && "mua" !in compact && "khongcocauthu" !in compact && "chieumo" !in compact) -> FAILURE
                 "cham de thoat" in text && "that bai" in text -> FAILURE
-                "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "xacsuat" !in compact && "baove" !in compact && "tangti" !in compact && "tangty" !in compact) -> SUCCESS
-                "cham de thoat" in text && "thanh cong" in text -> SUCCESS
+                "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "chieumo" !in compact && "chieu mo" !in text && "xacsuat" !in compact && "baove" !in compact && "tangti" !in compact && "tangty" !in compact) -> SUCCESS
+                "cham de thoat" in text && "thanh cong" in text && "chieumo" !in compact -> SUCCESS
                 "xac nhan nang cap" in text -> UPGRADE_CONFIRM
                 "gia toi da moi muc" in text && "so luong" in text -> BULK_BUY
                 ("choncauthulamnguyenlieu" in compact || "lamnguyenlieu" in compact) -> OWNED_FODDER

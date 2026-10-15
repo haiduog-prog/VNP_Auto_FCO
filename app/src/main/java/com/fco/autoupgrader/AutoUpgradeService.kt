@@ -492,6 +492,18 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             delay(1200L)
                             continue
                         }
+                        UpgradeScreen.BUY_RESULT -> {
+                            updateStatus("Đóng thông báo chiêu mộ thành công...")
+                            performHumanTap(PointF(w * 0.500f, h * 0.886f))
+                            delay(1200L)
+                            continue
+                        }
+                        UpgradeScreen.BUY_CONFIRM -> {
+                            updateStatus("Xác nhận mua số lượng lớn...")
+                            performHumanTap(PointF(w * 0.736f, h * 0.726f))
+                            delay(1000L)
+                            continue
+                        }
                         UpgradeScreen.BUY_UNAVAILABLE -> {
                             performHumanTap(PointF(w * 0.500f, h * 0.625f))
                             delay(800L)
@@ -502,7 +514,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                                 stopAutoUpgrade("Dừng: Không trở lại được màn nâng cấp.")
                                 break
                             }
-                            performHumanTap(PointF(w * 0.934f, h * 0.364f))
+                            performHumanTap(PointF(w * 0.915f, h * 0.350f))
                             delay(1000L)
                             continue
                         }
@@ -713,6 +725,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
                 val updatedMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
                 totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 5)
+            } else {
                 val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 5)
                 totalSelected += fromStock
 
@@ -1143,15 +1156,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     if (resultScreen != UpgradeScreen.BUY_RESULT) continue
                     if (!fodderScanner.isGreenButtonAt(result, 0.500f, 0.886f)) return false
                     if (!performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))) return false
-                    delay(900L)
-                    val afterResult = takeScreenBitmapSafely() ?: return false
-                    when (fodderScanner.detectScreen(afterResult)) {
-                        UpgradeScreen.OWNED_FODDER -> Unit
-                        UpgradeScreen.BULK_BUY -> {
-                            if (!performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) return false
-                            delay(1000L)
+                    delay(1200L)
+
+                    var settledScreen: UpgradeScreen = UpgradeScreen.UNKNOWN
+                    for (closeWait in 1..4) {
+                        val after = takeScreenBitmapSafely() ?: continue
+                        settledScreen = fodderScanner.detectScreen(after)
+                        if (settledScreen == UpgradeScreen.OWNED_FODDER || settledScreen == UpgradeScreen.BULK_BUY) {
+                            break
                         }
-                        else -> return false
+                        if (settledScreen == UpgradeScreen.BUY_RESULT) {
+                            performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))
+                        }
+                        delay(800L)
+                    }
+
+                    if (settledScreen == UpgradeScreen.BULK_BUY) {
+                        updateStatus("↩️ Trở lại Tab 1: Cầu thủ sở hữu...")
+                        if (!performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) return false
+                        delay(1200L)
                     }
                     if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
                     boughtThisOvr = true
