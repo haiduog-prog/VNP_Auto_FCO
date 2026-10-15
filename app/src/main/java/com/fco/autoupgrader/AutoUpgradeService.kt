@@ -184,9 +184,44 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     croppedBitmap = res.croppedBitmap
                 )
             }
+            // Fallback khi có phôi: Đọc trực tiếp huy hiệu trên thẻ cầu thủ bên trái (+5)
+            val leftCardRect = Rect(
+                (0.088f * screenW).roundToInt(),
+                (0.285f * screenH).roundToInt(),
+                (0.165f * screenW).roundToInt(),
+                (0.335f * screenH).roundToInt()
+            )
+            val leftCardRes = detector.detectCardLevel(screenBitmap, leftCardRect)
+            if (leftCardRes.level != null) {
+                return DetectionResult(
+                    level = leftCardRes.level,
+                    confidence = leftCardRes.confidence,
+                    method = "Thẻ trái(+${leftCardRes.level})",
+                    croppedBitmap = leftCardRes.croppedBitmap
+                )
+            }
             return res
         }
-        return detector.detectCardLevel(screenBitmap, roiRect)
+        val res = detector.detectCardLevel(screenBitmap, roiRect)
+        if (res.level != null) return res
+
+        // Fallback khi chưa có phôi: Đọc trực tiếp huy hiệu trên thẻ cầu thủ bên trái
+        val leftCardRect = Rect(
+            (0.088f * screenW).roundToInt(),
+            (0.285f * screenH).roundToInt(),
+            (0.165f * screenW).roundToInt(),
+            (0.335f * screenH).roundToInt()
+        )
+        val leftCardRes = detector.detectCardLevel(screenBitmap, leftCardRect)
+        if (leftCardRes.level != null) {
+            return DetectionResult(
+                level = leftCardRes.level,
+                confidence = leftCardRes.confidence,
+                method = "Thẻ trái(+${leftCardRes.level})",
+                croppedBitmap = leftCardRes.croppedBitmap
+            )
+        }
+        return res
     }
 
     private suspend fun detectResultLevel(bitmap: Bitmap): DetectionResult = detector.detectCardLevel(
@@ -514,12 +549,21 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     }
                     val finalLevel = detectCurrentCardLevelSmart(finalShot, w, h, roi)
                     val finalOvr = fodderScanner.detectCurrentCardOvr(finalShot)
+                    android.util.Log.i("FCO_STATUS", "Xác minh trước nâng: finalLevel=${finalLevel.level}(conf=${finalLevel.confidence}, m=${finalLevel.method}), finalOvr=$finalOvr (gốc: lvl=${level.level}, ovr=$ovr)")
+                    val gaugeOk = if (config.requireFullGauge) fodderScanner.isUpgradeGaugeFullGreen(finalShot)
+                                  else fodderScanner.countSlottedFodders(finalShot) >= config.fodderCountPerUpgrade
                     if (finalLevel.level != level.level || finalLevel.confidence < 0.90f || finalOvr != ovr ||
-                        finalLevel.level >= config.targetLevel ||
-                        (config.requireFullGauge && !fodderScanner.isUpgradeGaugeFullGreen(finalShot)) ||
-                        (!config.requireFullGauge && fodderScanner.countSlottedFodders(finalShot) < config.fodderCountPerUpgrade)
+                        finalLevel.level >= config.targetLevel || !gaugeOk
                     ) {
-                        stopAutoUpgrade("Dừng: Cấp/OVR/phôi thay đổi hoặc chưa rõ trước nâng cấp.")
+                        val reason = when {
+                            finalLevel.level == null -> "Chưa rõ cấp thẻ trước khi nâng (conf=${finalLevel.confidence})"
+                            finalLevel.level != level.level -> "Cấp thẻ đổi: ${level.level} -> ${finalLevel.level}"
+                            finalOvr != ovr -> "OVR đổi: $ovr -> $finalOvr"
+                            finalLevel.level >= config.targetLevel -> "Đã đạt cấp đích ${config.targetLevel}"
+                            !gaugeOk -> "Thanh nâng cấp chưa đủ"
+                            else -> "Điều kiện nâng cấp không thỏa"
+                        }
+                        stopAutoUpgrade("Dừng: $reason.")
                         break
                     }
                     updateStatus("🔨 Nâng cấp lần ${++attempts}: thẻ +${level.level}, OVR $ovr")

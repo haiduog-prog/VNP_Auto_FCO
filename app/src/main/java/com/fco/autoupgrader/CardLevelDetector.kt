@@ -104,16 +104,56 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         )
     }
 
+    private fun findBadgeBounds(soft: Bitmap): Rect {
+        val w = soft.width
+        val h = soft.height
+        var minX = w
+        var minY = h
+        var maxX = 0
+        var maxY = 0
+        var matchCount = 0
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val c = soft.getPixel(x, y)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                val lum = (0.299f * r + 0.587f * g + 0.114f * b).roundToInt()
+
+                if (lum < 45) continue
+
+                val isBadgePixel = (lum in 50..120 && abs(r - g) <= 20 && abs(g - b) <= 20 && abs(r - b) <= 20) || (lum >= 100)
+                if (isBadgePixel) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    matchCount++
+                }
+            }
+        }
+
+        return if (matchCount >= 40 && maxX > minX + 16 && maxY > minY + 10) {
+            Rect(minX, minY, maxX + 1, maxY + 1)
+        } else {
+            Rect(0, 0, w, h)
+        }
+    }
+
     private fun detectBadgeTierRange(roiBitmap: Bitmap): IntRange? {
         val soft = ensureSoftwareBitmap(roiBitmap)
         val w = soft.width
         val h = soft.height
         if (w < 16 || h < 12) return null
 
-        val xStart = (w * 0.20f).roundToInt().coerceIn(0, w - 2)
-        val xEnd = (w * 0.32f).roundToInt().coerceIn(xStart + 1, w - 1)
-        val yStart = (h * 0.35f).roundToInt().coerceIn(0, h - 2)
-        val yEnd = (h * 0.65f).roundToInt().coerceIn(yStart + 1, h - 1)
+        val badge = findBadgeBounds(soft)
+        val bw = badge.width()
+        val bh = badge.height()
+        val xStart = (badge.left + bw * 0.18f).roundToInt().coerceIn(0, w - 2)
+        val xEnd = (badge.left + bw * 0.32f).roundToInt().coerceIn(xStart + 1, w - 1)
+        val yStart = (badge.top + bh * 0.35f).roundToInt().coerceIn(0, h - 2)
+        val yEnd = (badge.top + bh * 0.65f).roundToInt().coerceIn(yStart + 1, h - 1)
 
         var rSum = 0L
         var gSum = 0L
@@ -182,12 +222,13 @@ class CardLevelDetector(private val config: UpgradeConfig) {
 
     private fun cropInnerDigit(src: Bitmap): Bitmap {
         val soft = ensureSoftwareBitmap(src)
-        val w = soft.width
-        val h = soft.height
-        val l = (w * 0.39f).roundToInt().coerceIn(0, w - 4)
-        val t = (h * 0.28f).roundToInt().coerceIn(0, h - 4)
-        val r = (w * 0.61f).roundToInt().coerceIn(l + 4, w)
-        val b = (h * 0.76f).roundToInt().coerceIn(t + 4, h)
+        val badge = findBadgeBounds(soft)
+        val bw = badge.width()
+        val bh = badge.height()
+        val l = (badge.left + bw * 0.25f).roundToInt().coerceIn(0, soft.width - 4)
+        val t = (badge.top + bh * 0.15f).roundToInt().coerceIn(0, soft.height - 4)
+        val r = (badge.left + bw * 0.75f).roundToInt().coerceIn(l + 4, soft.width)
+        val b = (badge.top + bh * 0.85f).roundToInt().coerceIn(t + 4, soft.height)
         return Bitmap.createBitmap(soft, l, t, r - l, b - t)
     }
 
@@ -241,11 +282,28 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         val soft = ensureSoftwareBitmap(roiBitmap)
         val rw = soft.width
         val rh = soft.height
-        val l = (rw * 0.25f).roundToInt().coerceIn(0, rw - 4)
-        val t = (rh * 0.22f).roundToInt().coerceIn(0, rh - 4)
-        val r = (rw * 0.75f).roundToInt().coerceIn(l + 4, rw)
-        val b = (rh * 0.80f).roundToInt().coerceIn(t + 4, rh)
-        val inner = Bitmap.createBitmap(soft, l, t, r - l, b - t)
+        val badge = findBadgeBounds(soft)
+        val bw = badge.width()
+        val bh = badge.height()
+
+        // Inset nhỏ để loại bỏ đường viền 3D / đổ bóng của cạnh huy hiệu
+        val insetX = (bw * 0.04f).roundToInt().coerceIn(1, 3)
+        val insetY = (bh * 0.05f).roundToInt().coerceIn(1, 3)
+        val inner = if (bw >= 20 && bh >= 14) {
+            Bitmap.createBitmap(
+                soft,
+                (badge.left + insetX).coerceIn(0, rw - 4),
+                (badge.top + insetY).coerceIn(0, rh - 4),
+                (bw - insetX * 2).coerceIn(4, rw),
+                (bh - insetY * 2).coerceIn(4, rh)
+            )
+        } else {
+            val l = (rw * 0.25f).roundToInt().coerceIn(0, rw - 4)
+            val t = (rh * 0.22f).roundToInt().coerceIn(0, rh - 4)
+            val r = (rw * 0.75f).roundToInt().coerceIn(l + 4, rw)
+            val b = (rh * 0.80f).roundToInt().coerceIn(t + 4, rh)
+            Bitmap.createBitmap(soft, l, t, r - l, b - t)
+        }
 
         // Chuyển phần chữ số bên trong thành chữ ĐEN trên nền TRẮNG để ML Kit đọc cực chuẩn
         val bin = Bitmap.createBitmap(inner.width, inner.height, Bitmap.Config.ARGB_8888)
@@ -254,7 +312,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
             for (x in 0 until inner.width) {
                 val c = inner.getPixel(x, y)
                 val lum = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)).roundToInt()
-                val isInk = if (lightOnDark) lum > 135 else lum < 115
+                val isInk = if (lightOnDark) lum > 135 else lum < 120
                 bin.setPixel(x, y, if (isInk) Color.BLACK else Color.WHITE)
             }
         }
@@ -286,8 +344,21 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         )
         canvas.drawBitmap(bin, null, destRect, paint)
 
-        val rawText = runMlKitOcr(canvasBitmap)
-        return parseLevelFromText(rawText)
+        var rawText = runMlKitOcr(canvasBitmap)
+        var parsed = parseLevelFromText(rawText)
+        if (parsed == null) {
+            // Thử chạy trực tiếp không có tiền tố LV với đệm trắng
+            val padW = bin.width * scale + pad * 2
+            val padH = (bin.height * scale + pad * 2).coerceAtLeast(100)
+            val directCanvasBitmap = Bitmap.createBitmap(padW, padH, Bitmap.Config.ARGB_8888)
+            val dCanvas = Canvas(directCanvasBitmap)
+            dCanvas.drawColor(Color.WHITE)
+            val dTop = (padH - bin.height * scale) / 2
+            dCanvas.drawBitmap(bin, null, Rect(pad, dTop, pad + bin.width * scale, dTop + bin.height * scale), paint)
+            rawText = runMlKitOcr(directCanvasBitmap)
+            parsed = parseLevelFromText(rawText)
+        }
+        return parsed
     }
 
     private suspend fun runMlKitOcr(bitmap: Bitmap): String =
@@ -304,17 +375,31 @@ class CardLevelDetector(private val config: UpgradeConfig) {
 
     private fun parseLevelFromText(text: String): Int? {
         if (text.isBlank()) return null
-        // Bỏ tiền tố LV nếu có và chuẩn hóa các ký tự hay nhầm với số 1, 5, 8
+        android.util.Log.d("FCO_OCR", "Raw OCR text: '$text'")
+        // 1. Tiền tố LV hoặc +: ví dụ "LV 6", "LV6", "+6", "+ 6"
+        val prefixMatch = Regex("""(?i)(?:LV|\+)\s*(\d{1,2})""").find(text)
+        if (prefixMatch != null) {
+            val num = prefixMatch.groupValues[1].toIntOrNull()
+            if (num != null && num in 1..12) return num
+        }
+        // 2. Số độc lập từ 1..12
+        val wordMatch = Regex("""\b(1[0-2]|[1-9])\b""").find(text)
+        if (wordMatch != null) {
+            val num = wordMatch.groupValues[1].toIntOrNull()
+            if (num != null && num in 1..12) return num
+        }
+        // 3. Chuẩn hóa thay thế các ký tự hay bị nhận nhầm
         val stripped = text.uppercase()
-            .replace("LV", "")
+            .replace(Regex("""(?i)LV[\s.:-]*"""), "")
             .replace(" ", "")
             .replace("\n", "")
+            .replace("\r", "")
             .replace("I", "1")
             .replace("L", "1")
             .replace("|", "1")
             .replace("S", "5")
-        val regex = Regex("""(?<!\d)\+?(1[0-2]|[1-9])(?!\d)""")
-        val match = regex.find(stripped) ?: return null
-        return match.groupValues[1].toIntOrNull()?.coerceIn(1, 12)
+            .replace("B", "8")
+        val fallbackMatch = Regex("""(?<!\d)\+?(1[0-2]|[1-9])(?!\d)""").find(stripped)
+        return fallbackMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 12)
     }
 }
