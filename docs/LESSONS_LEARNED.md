@@ -190,3 +190,27 @@ Mọi thay đổi liên quan đến luồng điều khiển, OCR hoặc tọa đ
 3. **Live Logcat Streaming**: Theo dõi trực tiếp qua logcat các tag `FCO_STATUS`, `FCO_BUY`, `FCO_OCR`, `FCO_SCREEN`.
 4. **Screencap Validation**: Chụp màn hình (`screencap -p`) tại các điểm nút (chọn phôi, popup mua, xác minh trước khi đập) để đảm bảo không có hiện tượng click lệch hoặc nhận diện sai.
 
+---
+
+## 8. Bài Học Về Nhận Diện Huy Hiệu Kim Cương (+11..+13) & Xung Đột Bậc Màu (Diamond Badge & Tier Compatibility)
+
+### 8.1. Nguyên nhân cốt lõi gây lỗi "Chưa rõ số cấp thẻ" trên thẻ cấp cao
+* **Hiện tượng**: Trên thiết bị thực với thẻ J. Stones (+11 đang nâng +12), ảnh crop huy hiệu hiển thị số `12` cực kỳ rõ nét và OCR đọc chuẩn xác `Raw OCR text: 'LV\n12'`, nhưng hệ thống vẫn báo: `⚠️ Chưa rõ số cấp thẻ. 🟢 FULL 5 VẠCH XANH LÁ`.
+* **Cơ chế gây lỗi**:
+  - Huy hiệu +11..+13 trong FC Online Mobile là huy hiệu Kim Cương / Bạch Kim / Cầu Vồng (Diamond / Iridescent). Nền huy hiệu có độ sáng cao ($avg \ge 140$).
+  - Thuật toán `detectBadgeTierRange` cũ chỉ định nghĩa 4 nhóm: `1..1` (Xám), `2..4` (Đồng), `5..7` (Bạc), `8..10` (Vàng). Khi gặp nền sáng cao của huy hiệu Kim Cương, nó bị nhận diện nhầm thành Bạc (`5..7`).
+  - Sau đó, bước xác minh OCR kiểm tra điều kiện `ocrLevel in tierRange`: với `ocrLevel = 12` và `tierRange = 5..7`, biểu thức `12 in 5..7` trả về `false`! Kết quả OCR đúng bị loại bỏ hoàn toàn và trả về `level = null`.
+
+### 8.2. Giải pháp khắc phục triệt để
+1. **Nhận diện dải màu Kim Cương (+11..+13)**:
+   - Quét quang phổ màu phản quang đặc trưng (ánh xanh ngọc Cyan: $B > 175, G > 155, R < 145$ và ánh hồng tím: $R > 190, B > 175, G < 160$).
+   - Nếu phát hiện $\ge 20$ pixel phản quang trên nền sáng $\to$ xác định là bậc `11..13`.
+2. **Quy tắc tương thích bậc huy hiệu (`isTierCompatible`)**:
+   - Cả Bạc (`5..7`) và Kim Cương (`11..13`) đều là dạng nền sáng chữ đen.
+   - Hàm `isTierCompatible(level, tierRange)` cho phép hoán đổi tương thích giữa `5..7` và `11..13` để ngay cả khi ánh sáng màn hình bị tối/lệch màu, OCR số hai chữ số (11, 12, 13) hoặc số một chữ số (5, 6, 7) không bao giờ bị loại bỏ sai.
+3. **Hiệu chỉnh vùng đọc thẻ bên trái (`leftCardRect`)**:
+   - Thu gọn tọa độ đáy từ `0.335f * h` về `0.318f * h` để loại bỏ hoàn toàn logo mùa thẻ (ví dụ `BOE`) nằm ngay dưới số cấp thẻ, ngăn OCR đọc lẫn text mùa giải.
+4. **Đồng bộ hóa ẩn Menu Nổi khi chụp ảnh (`takeScreenBitmapSafely`)**:
+   - Đảm bảo delay an toàn 160ms sau khi set `View.INVISIBLE` cho Menu Nổi để SurfaceFlinger kịp tổng hợp khung hình game sạch bên dưới, tránh việc panel cài đặt che mất vị trí huy hiệu thẻ.
+
+

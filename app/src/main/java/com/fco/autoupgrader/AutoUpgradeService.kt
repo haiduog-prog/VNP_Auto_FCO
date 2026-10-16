@@ -104,7 +104,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     }
 
     private fun seedDefaultTemplatesIfNeeded() {
-        for (lvl in 1..12) {
+        for (lvl in 1..13) {
             if (config.loadTemplateBitmap(lvl) == null) {
                 runCatching {
                     assets.open("default_level_$lvl.png").use { stream ->
@@ -189,7 +189,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 (0.088f * screenW).roundToInt(),
                 (0.285f * screenH).roundToInt(),
                 (0.165f * screenW).roundToInt(),
-                (0.335f * screenH).roundToInt()
+                (0.318f * screenH).roundToInt()
             )
             val leftCardRes = detector.detectCardLevel(screenBitmap, leftCardRect)
             if (leftCardRes.level != null) {
@@ -210,7 +210,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             (0.088f * screenW).roundToInt(),
             (0.285f * screenH).roundToInt(),
             (0.165f * screenW).roundToInt(),
-            (0.335f * screenH).roundToInt()
+            (0.318f * screenH).roundToInt()
         )
         val leftCardRes = detector.detectCardLevel(screenBitmap, leftCardRect)
         if (leftCardRes.level != null) {
@@ -1390,7 +1390,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         calibrationOverlay.setTemporarilyHidden(true)
         controlOverlay.setTemporarilyHidden(true)
         try {
-            delay(120L)
+            delay(160L)
             repeat(2) {
                 val bitmap = captureOnce()
                 if (bitmap != null) return bitmap

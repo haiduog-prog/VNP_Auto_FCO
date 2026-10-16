@@ -60,7 +60,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         }
 
         // 1. Ưu tiên 1: So khớp ảnh mẫu phần chữ số bên trong (Inner-Digit ZNCC), chỉ xét các mẫu cùng bậc màu huy hiệu
-        val savedLevels = config.getSavedTemplateLevels().filter { tierRange == null || it in tierRange || it >= 11 }
+        val savedLevels = config.getSavedTemplateLevels().filter { isTierCompatible(it, tierRange) }
         if (savedLevels.isNotEmpty()) {
             var bestLevel: Int? = null
             var bestScore = -1f
@@ -84,7 +84,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
 
         // 2. Ưu tiên 2: Nhận diện chữ số tự động bằng Google ML Kit OCR (nhị phân hóa nền trắng chữ đen)
         val ocrLevel = recognizeLevelWithOcr(roiBitmap, tierRange)
-        if (ocrLevel != null && (tierRange == null || ocrLevel in tierRange)) {
+        if (ocrLevel != null && isTierCompatible(ocrLevel, tierRange)) {
             return DetectionResult(
                 level = ocrLevel,
                 confidence = 0.94f,
@@ -93,8 +93,8 @@ class CardLevelDetector(private val config: UpgradeConfig) {
             )
         }
 
-        // 3. Nếu huy hiệu đã sang bậc Bạc (+5..+7) hoặc Vàng (+8..+10) mà chưa có mẫu riêng và OCR bị nhiễu
-        // Màu bạc/vàng chỉ xác định một nhóm cấp; không được dùng để quyết định đập tiếp.
+        // 3. Nếu huy hiệu đã sang bậc Bạc (+5..+7), Vàng (+8..+10) hoặc Kim Cương (+11..+13) mà chưa có mẫu riêng và OCR bị nhiễu
+        // Không được tự đoán cấp để đảm bảo an toàn tuyệt đối.
 
         return DetectionResult(
             level = null,
@@ -141,6 +141,16 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         }
     }
 
+    private fun isTierCompatible(level: Int, tierRange: IntRange?): Boolean {
+        if (tierRange == null) return level in 1..13
+        if (level in tierRange) return true
+        // Cả Bạc (+5..+7) và Kim Cương / Cầu Vồng (+11..+13) đều là nhóm huy hiệu nền sáng, chữ số đen
+        // Cho phép linh hoạt tương thích để OCR không bao giờ bị loại nhầm do ánh sáng/hiệu ứng lấp lánh
+        if (tierRange == 5..7 && level in 11..13) return true
+        if (tierRange == 11..13 && level in 5..7) return true
+        return false
+    }
+
     private fun detectBadgeTierRange(roiBitmap: Bitmap): IntRange? {
         val soft = ensureSoftwareBitmap(roiBitmap)
         val w = soft.width
@@ -182,14 +192,31 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         if (r in 160..242 && g in 100..172 && b in 60..132 && (r - b) >= 55 && r > g && g > b) {
             return 2..4
         }
-        // +5..+7: Bạc (Silver) RGB ~(195..230, 200..235, 205..245)
-        val avg = (r + g + b) / 3
-        if (avg >= 155 && abs(r - g) <= 24 && abs(g - b) <= 24 && abs(r - b) <= 32) {
-            return 5..7
-        }
         // +8..+10: Vàng (Gold) RGB ~(235..255, 185..235, 45..135)
         if (r >= 200 && g >= 155 && b <= 145 && (r - b) >= 80 && (g - b) >= 40) {
             return 8..10
+        }
+        // Nhóm huy hiệu nền sáng: Bạc (+5..+7) & Kim Cương / Cầu Vồng (+11..+13)
+        val avg = (r + g + b) / 3
+        if (avg >= 135) {
+            // Kiểm tra ánh cầu vồng cyan/vàng/tím của Kim cương (+11..+13)
+            var iridescentCount = 0
+            for (by in badge.top until badge.bottom.coerceAtMost(h)) {
+                for (bx in badge.left until badge.right.coerceAtMost(w)) {
+                    val px = soft.getPixel(bx, by)
+                    val pr = Color.red(px)
+                    val pg = Color.green(px)
+                    val pb = Color.blue(px)
+                    if (pb > 175 && pg > 155 && pr < 145) iridescentCount++
+                    if (pr > 190 && pb > 175 && pg < 160) iridescentCount++
+                }
+            }
+            if (iridescentCount >= 20) {
+                return 11..13
+            }
+            if (abs(r - g) <= 28 && abs(g - b) <= 28 && abs(r - b) <= 35) {
+                return 5..7
+            }
         }
         return null
     }
