@@ -62,6 +62,10 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 "test_read" -> testSingleDetection()
                 "test_buy" -> testSingleAutoBuy()
                 "test_fill" -> testFillFodder()
+                "test_bp" -> serviceScope.launch {
+                    val (w, h) = getScreenSize()
+                    ensureBpProtectionEnabled(w, h)
+                }
                 "hide", "close" -> hideOverlay()
                 "show" -> showOverlay()
                 "set_ceiling" -> {
@@ -301,8 +305,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             if (res.level != null) {
                 val (minO, maxO) = config.getMinMaxOvrForTarget(lastDetectedCardOvr)
                 val bpLim = FodderSafetyScanner.formatBpShort(config.maxFodderBp)
+                val bp100Str = if (res.level >= 8) {
+                    if (fodderScanner.isBpProtection100PercentActive(shot)) " | 🛡️ BP 100%" else " | ⚠️ BP chưa 100%"
+                } else ""
                 updateStatus(
-                    "✅ Thẻ +${res.level} | OVR ${detectedOvr ?: "chưa rõ"} | $gaugeStr\n" +
+                    "✅ Thẻ +${res.level} | OVR ${detectedOvr ?: "chưa rõ"}$bp100Str | $gaugeStr\n" +
                             "🛡️ Phôi [+1] OVR $minO..$maxO & Giá <= $bpLim"
                 )
             } else {
@@ -440,53 +447,58 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     }
 
     /**
-     * Kích hoạt bảo vệ cấp độ nâng bằng BP (áp dụng cho thẻ >= +8):
-     * 1. Kiểm tra xem trên màn hình MAIN đã có khiên xanh "Bảo vệ cấp độ nâng cấp BP (100%)" chưa.
-     * 2. Nếu chưa, chạm nút "Bảo vệ cấp độ nâng" tại (0.274, 0.824).
-     * 3. Chờ popup hiện lên, chạm nút mũi tên phải ► tại (0.914, 0.778) 2 lần để chắc chắn tăng lên 100%.
-     * 4. Chạm checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" tại (0.926, 0.820).
-     * 5. Chạm nút "Áp dụng" tại (0.500, 0.965).
-     * 6. Kiểm tra lại xem khiên xanh bảo vệ BP đã kích hoạt thành công chưa.
+     * Kích hoạt và duy trì bảo vệ cấp độ nâng bằng BP ở mức tuyệt đối 100% (áp dụng cho thẻ >= +8):
+     * 1. Kiểm tra xem trên màn hình MAIN đã hiển thị khiên xanh và CHÍNH XÁC "(100%)" chưa.
+     * 2. Nếu chưa hoặc tỉ lệ thấp hơn (20%, 40%...), chạm nút "Bảo vệ cấp độ nâng" tại (0.274, 0.824).
+     * 3. Chờ popup hiện lên, chạm nút mũi tên phải ► liên tục 9 lần để đẩy từ bất kỳ mức nào lên kịch trần 100%.
+     * 4. Kiểm tra xem ô checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" đã được tích chưa; nếu chưa mới chạm tích.
+     * 5. Chạm nút "Áp dụng" tại (0.500, 0.974).
+     * 6. Chờ màn hình chính cập nhật và xác minh bắt buộc phải đạt "(100%)".
      */
     private suspend fun ensureBpProtectionEnabled(w: Int, h: Int): Boolean {
         val shot = takeScreenBitmapSafely() ?: return false
-        if (fodderScanner.isBpProtectionActive(shot)) {
-            android.util.Log.i("FCO_BP", "Bảo vệ BP đã được kích hoạt sẵn (100%).")
+        if (fodderScanner.isBpProtection100PercentActive(shot)) {
+            android.util.Log.i("FCO_BP", "Bảo vệ BP đã được kích hoạt sẵn ở mức 100%.")
             return true
         }
 
-        updateStatus("🛡️ Đang kích hoạt bảo vệ cấp độ nâng bằng BP...")
+        updateStatus("🛡️ Đang thiết lập bảo vệ cấp độ nâng bằng BP 100%...")
         // 1. Chạm nút mở popup "Bảo vệ cấp độ nâng"
         val openBtn = PointF(0.274f * w, 0.824f * h)
         if (!performHumanTap(openBtn)) return false
         delay(900L)
 
-        // 2. Chạm nút mũi tên phải ► 2 lần để đẩy tỉ lệ lên 100%
-        val rightArrow = PointF(0.914f * w, 0.778f * h)
-        performHumanTap(rightArrow)
-        delay(350L)
-        performHumanTap(rightArrow)
-        delay(350L)
+        // 2. Chạm nút mũi tên phải ► liên tục 9 lần để đảm bảo đạt 100%
+        val rightArrow = PointF(0.909f * w, 0.778f * h)
+        repeat(9) {
+            performHumanTap(rightArrow)
+            delay(120L)
+        }
+        delay(300L)
 
-        // 3. Chạm checkbox duy trì tỷ lệ bảo vệ
-        val checkbox = PointF(0.926f * w, 0.820f * h)
-        performHumanTap(checkbox)
-        delay(400L)
+        // 3. Kiểm tra ô checkbox duy trì tỷ lệ: Chỉ chạm khi CHƯA được tích (tránh uncheck)
+        val popupShot = takeScreenBitmapSafely()
+        if (popupShot != null && !fodderScanner.isBpPersistenceCheckboxChecked(popupShot)) {
+            val checkbox = PointF(0.932f * w, 0.819f * h)
+            performHumanTap(checkbox)
+            delay(350L)
+        }
 
-        // 4. Chạm nút "Áp dụng" màu xanh lá
-        val applyBtn = PointF(0.500f * w, 0.965f * h)
+        // 4. Chạm nút "Áp dụng" màu xanh lá (y=0.974)
+        val applyBtn = PointF(0.500f * w, 0.974f * h)
         if (!performHumanTap(applyBtn)) return false
         delay(1000L)
 
-        // 5. Xác minh lại trên màn hình xem khiên xanh bảo vệ BP đã kích hoạt thành công chưa
+        // 5. Xác minh lại trên màn hình chính: Bắt buộc phải là 100%
         val verifyShot = takeScreenBitmapSafely() ?: return false
-        val active = fodderScanner.isBpProtectionActive(verifyShot)
-        if (active) {
+        val active100 = fodderScanner.isBpProtection100PercentActive(verifyShot)
+        if (active100) {
             updateStatus("🛡️ Đã kích hoạt bảo vệ cấp độ nâng BP (100%) thành công!")
+            return true
         } else {
-            android.util.Log.e("FCO_BP", "Kích hoạt bảo vệ BP thất bại hoặc không đủ BP!")
+            android.util.Log.w("FCO_BP", "Bảo vệ BP chưa đạt 100% sau khi áp dụng!")
+            return false
         }
-        return active
     }
 
     // --- Luồng Auto Nâng Cấp Chính ---
@@ -639,9 +651,9 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     // Kiểm tra an toàn bảo vệ cấp độ bằng BP cho thẻ >= +8
                     val currentCardLevel = finalLevel.level
                     if (config.enableBpProtectionForHighLevel && currentCardLevel >= 8) {
-                        val isProtected = fodderScanner.isBpProtectionActive(finalShot) || ensureBpProtectionEnabled(w, h)
+                        val isProtected = fodderScanner.isBpProtection100PercentActive(finalShot) || ensureBpProtectionEnabled(w, h)
                         if (!isProtected) {
-                            stopAutoUpgrade("Dừng: Không thể kích hoạt bảo vệ BP cho thẻ +$currentCardLevel. Dừng lại để bảo vệ thẻ an toàn!")
+                            stopAutoUpgrade("Dừng: Bảo vệ BP chưa đạt 100% cho thẻ +$currentCardLevel. Dừng lại để bảo vệ thẻ an toàn!")
                             break
                         }
                     }

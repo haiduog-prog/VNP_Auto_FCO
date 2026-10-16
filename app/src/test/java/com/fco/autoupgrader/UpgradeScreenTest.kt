@@ -10,6 +10,7 @@ class UpgradeScreenTest {
     @Test fun resultWithDeltasIsNotUpgradePreview() {
         assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Thành công Cấp thẻ 5 +1 OVR 112 +2 Chạm để thoát"))
         assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Thất bại Cấp thẻ 1 Chạm để thoát"))
+        assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Phần thưởng bảo vệ nâng cấp thẻ J. Stones Cấp thẻ 11 OVR 110 Chạm để thoát"))
         assertEquals(UpgradeScreen.FAILURE, UpgradeScreen.fromText("Nâng cấp thất bại! M. Reus Cấp thẻ 1 OVR 106"))
         assertEquals(UpgradeScreen.SUCCESS, UpgradeScreen.fromText("Nâng cấp thành công! M. Reus Cấp thẻ 4 OVR 110"))
     }

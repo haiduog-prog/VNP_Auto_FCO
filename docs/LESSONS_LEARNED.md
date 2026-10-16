@@ -180,6 +180,26 @@ flowchart TD
   - Khi nâng cấp thất bại dưới sự bảo vệ của BP 100%: Cấp thẻ không bị tụt (ví dụ thẻ +11 giữ nguyên +11), game tự động hoàn tất và trở về màn hình `MAIN`.
   - Bot cập nhật thông báo bảo toàn cấp thẻ: *"🛡️ Thẻ đã được bảo vệ bởi BP (vẫn giữ cấp +N). Tiếp tục nâng lại..."* và lập tức tiếp tục chu trình nạp phôi để đập lại mà không bị gián đoạn.
 
+### 6.4. Đảm bảo và duy trì tuyệt đối tỷ lệ bảo vệ BP 100% (Strict 100% BP Protection Enforcement)
+* **Vấn đề thực tế phát hiện**:
+  - Từng có trường hợp game hiển thị: `Bảo vệ cấp độ nâng cấp BP (20%)` hoặc `(30%)`, nhưng bot vẫn nhận định là đã được bảo vệ và tiếp tục chu trình nâng cấp.
+  - **Nguyên nhân cốt lõi**:
+    1. Hàm kiểm tra cũ chỉ đếm số lượng pixel xanh lá (`r < 70, g > 160, b in 35..165`). Vì khi ở mức 20% hay 40%, khiên và dòng chữ vẫn mang màu xanh lá nên bot bị nhận diện sai là đã bật.
+    2. Trong popup cài đặt bảo vệ: Mỗi lần chạm nút mũi tên phải ► chỉ tăng 10% (ví dụ từ 20% lên 30%). Code cũ chỉ chạm 2 lần nên không thể nào chạm tới mốc 100%.
+    3. Ô checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP": Nếu đã được tích sẵn (màu xanh dương) mà bot chạm thêm một lần nữa sẽ bị bỏ chọn (uncheck).
+    4. Tọa độ nút "Áp dụng" màu xanh lá cũ (y = 0.965f) nằm quá sát mép trên, dễ trượt bấm do rung sai số.
+* **Giải pháp khắc phục triệt để**:
+  1. **Nhận diện chính xác 100% (`isBpProtection100PercentActive`)**:
+     - Kết hợp kiểm tra pixel xanh lá của khiên và OCR vùng chữ: Bắt buộc chuỗi văn bản phải chứa cụm `"100"` (loại bỏ hoàn toàn các mức 20%, 30%, 40%...).
+  2. **Đẩy kịch trần 100%**:
+     - Chạm nút mũi tên phải ► liên tục 9 lần (mỗi lần tăng 10%) để đảm bảo từ bất kỳ mức nào (kể cả 0% hay 10%) đều đạt mức tối đa 100%.
+  3. **Kiểm tra trạng thái Checkbox (`isBpPersistenceCheckboxChecked`)**:
+     - Quét điểm ảnh màu xanh dương rực rỡ (`Blue > 190, Red < 90`). CHỈ chạm vào checkbox khi nó CHƯA được tích chọn (tránh làm mất dấu check).
+  4. **Tọa độ bấm Áp dụng chuẩn**:
+     - `PointF(0.500f * w, 0.974f * h)` trúng chính xác trọng tâm nút màu xanh lá ở đáy màn hình.
+  5. **Nguyên tắc Fail-Safe tuyệt đối**:
+     - Sau khi bấm Áp dụng, bot chụp lại màn hình chính và xác minh lại bằng OCR. Nếu vẫn chưa đạt đúng 100%, bot DỪNG NGAY auto nâng cấp và cảnh báo người dùng.
+
 ---
 
 ## 7. Tổng Kết Quy Tắc Kiểm Thử Trên Thiết Bị Thực (Live Device Verification)

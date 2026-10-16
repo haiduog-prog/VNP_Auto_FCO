@@ -533,10 +533,10 @@ class FodderSafetyScanner(context: Context) {
     }
 
     /**
-     * Kiểm tra xem trên màn hình Nâng cấp có đang hiển thị khiên xanh và chữ
-     * "Bảo vệ cấp độ nâng cấp BP (100%)" hay không (x = 0.40..0.95, y = 0.505..0.540).
+     * Kiểm tra xem trên màn hình Nâng cấp có đang hiển thị khiên xanh và CHÍNH XÁC mức "(100%)" hay không.
+     * Vùng kiểm tra: x = 0.40..0.95, y = 0.505..0.540.
      */
-    fun isBpProtectionActive(fullScreenBitmap: Bitmap): Boolean {
+    suspend fun isBpProtection100PercentActive(fullScreenBitmap: Bitmap): Boolean {
         val soft = ensureSoftware(fullScreenBitmap)
         val w = soft.width
         val h = soft.height
@@ -557,7 +557,36 @@ class FodderSafetyScanner(context: Context) {
                 }
             }
         }
-        return greenCount >= 40
+        // Nếu không có khiên xanh / chữ xanh -> chắc chắn chưa bật
+        if (greenCount < 30) return false
+
+        // Kiểm tra xem chữ có chứa "100" hay không (tránh các mức 20%, 30%, 40%...)
+        val text = readRegion(fullScreenBitmap, 0.70f, 0.505f, 0.95f, 0.540f).replace(" ", "")
+        return text.contains("100")
+    }
+
+    /**
+     * Kiểm tra xem ô checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" trong popup đã được tích chọn chưa.
+     * Khi đã tích chọn, ô vuông sẽ có dấu check màu xanh dương rực rỡ (Blue > 190, Red < 90).
+     */
+    fun isBpPersistenceCheckboxChecked(bitmap: Bitmap): Boolean {
+        val soft = ensureSoftware(bitmap)
+        val w = soft.width
+        val h = soft.height
+        val x1 = (0.90f * w).roundToInt().coerceIn(0, w - 1)
+        val x2 = (0.96f * w).roundToInt().coerceIn(x1, w - 1)
+        val y1 = (0.80f * h).roundToInt().coerceIn(0, h - 1)
+        val y2 = (0.84f * h).roundToInt().coerceIn(y1, h - 1)
+        var blueCount = 0
+        for (y in y1..y2 step 2) {
+            for (x in x1..x2 step 2) {
+                val p = soft.getPixel(x, y)
+                val r = Color.red(p)
+                val b = Color.blue(p)
+                if (b > 190 && r < 90) blueCount++
+            }
+        }
+        return blueCount >= 30
     }
 
     /**
