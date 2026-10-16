@@ -449,11 +449,12 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     /**
      * Kích hoạt và duy trì bảo vệ cấp độ nâng bằng BP ở mức tuyệt đối 100% (áp dụng cho thẻ >= +8):
      * 1. Kiểm tra xem trên màn hình MAIN đã hiển thị khiên xanh và CHÍNH XÁC "(100%)" chưa.
-     * 2. Nếu chưa hoặc tỉ lệ thấp hơn (20%, 40%...), chạm nút "Bảo vệ cấp độ nâng" tại (0.274, 0.824).
-     * 3. Chờ popup hiện lên, chạm nút mũi tên phải ► liên tục 9 lần để đẩy từ bất kỳ mức nào lên kịch trần 100%.
-     * 4. Kiểm tra xem ô checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" đã được tích chưa; nếu chưa mới chạm tích.
-     * 5. Chạm nút "Áp dụng" tại (0.500, 0.974).
-     * 6. Chờ màn hình chính cập nhật và xác minh bắt buộc phải đạt "(100%)".
+     * 2. Nếu chưa hoặc tỉ lệ thấp hơn (90%, 80%, không sử dụng...), mở popup nếu chưa mở.
+     * 3. Chạm nút mũi tên phải ► liên tục 14 lần để đẩy kịch trần từ 0% lên 100% (chỉ cần 10 bước, 14 bước để bù lag).
+     * 4. Kiểm tra ô checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" và chỉ chạm nếu chưa được tích chọn.
+     * 5. Kiểm tra 2 lớp xác minh trong popup đã đạt 100% chưa; nếu chưa, bấm thêm 6 lần. Nếu vẫn không đạt, đóng an toàn, không bấm Áp dụng.
+     * 6. Chạm nút "Áp dụng" tại (0.500, 0.974).
+     * 7. Chờ popup đóng và xác minh lại trên màn hình chính: Bắt buộc phải đạt "(100%)".
      */
     private suspend fun ensureBpProtectionEnabled(w: Int, h: Int): Boolean {
         val shot = takeScreenBitmapSafely() ?: return false
@@ -463,35 +464,87 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
 
         updateStatus("🛡️ Đang thiết lập bảo vệ cấp độ nâng bằng BP 100%...")
-        // 1. Chạm nút mở popup "Bảo vệ cấp độ nâng"
-        val openBtn = PointF(0.274f * w, 0.824f * h)
-        if (!performHumanTap(openBtn)) return false
-        delay(900L)
 
-        // 2. Chạm nút mũi tên phải ► liên tục 9 lần để đảm bảo đạt 100%
-        val rightArrow = PointF(0.909f * w, 0.778f * h)
-        repeat(9) {
-            performHumanTap(rightArrow)
-            delay(120L)
+        // 1. Mở popup nếu chưa mở
+        var currentShot = shot
+        if (!fodderScanner.isBpPopupOpen(currentShot)) {
+            val openBtn = PointF(0.274f * w, 0.824f * h)
+            performHumanTap(openBtn)
+            delay(700L)
+            currentShot = takeScreenBitmapSafely() ?: return false
+            if (!fodderScanner.isBpPopupOpen(currentShot)) {
+                // Fallback: chạm vào dòng text bảo vệ BP ở giữa (0.650, 0.522)
+                val rowBtn = PointF(0.650f * w, 0.522f * h)
+                performHumanTap(rowBtn)
+                delay(700L)
+                currentShot = takeScreenBitmapSafely() ?: return false
+            }
         }
-        delay(300L)
+
+        if (!fodderScanner.isBpPopupOpen(currentShot)) {
+            android.util.Log.w("FCO_BP", "Không thể mở popup cài đặt bảo vệ BP!")
+            return false
+        }
+
+        // 2. Chạm nút mũi tên phải ► liên tục 14 lần để đảm bảo đạt 100% (từ 0% chỉ cần 10 lần)
+        val rightArrow = PointF(0.909f * w, 0.778f * h)
+        repeat(14) {
+            performHumanTap(rightArrow)
+            delay(130L)
+        }
+        delay(350L)
 
         // 3. Kiểm tra ô checkbox duy trì tỷ lệ: Chỉ chạm khi CHƯA được tích (tránh uncheck)
-        val popupShot = takeScreenBitmapSafely()
+        var popupShot = takeScreenBitmapSafely()
         if (popupShot != null && !fodderScanner.isBpPersistenceCheckboxChecked(popupShot)) {
             val checkbox = PointF(0.932f * w, 0.819f * h)
             performHumanTap(checkbox)
             delay(350L)
+            popupShot = takeScreenBitmapSafely()
         }
 
-        // 4. Chạm nút "Áp dụng" màu xanh lá (y=0.974)
+        // 4. Xác thực bên trong popup đã đạt 100% chưa trước khi bấm Áp dụng
+        if (popupShot != null && !fodderScanner.isBpPopupAt100Percent(popupShot)) {
+            android.util.Log.w("FCO_BP", "Popup chưa đạt 100% sau 14 lần chạm, thử chạm thêm...")
+            repeat(6) {
+                performHumanTap(rightArrow)
+                delay(150L)
+            }
+            delay(350L)
+            popupShot = takeScreenBitmapSafely()
+        }
+
+        if (popupShot != null && !fodderScanner.isBpPopupAt100Percent(popupShot)) {
+            android.util.Log.e("FCO_BP", "Cảnh báo an toàn: Popup BP vẫn chưa đạt 100%! Hủy thao tác để tránh lưu sai tỉ lệ.")
+            // Chạm ra ngoài để đóng popup an toàn mà không bấm Áp dụng
+            performHumanTap(PointF(0.500f * w, 0.300f * h))
+            delay(500L)
+            return false
+        }
+
+        // 5. Chạm nút "Áp dụng" màu xanh lá (y=0.974)
         val applyBtn = PointF(0.500f * w, 0.974f * h)
         if (!performHumanTap(applyBtn)) return false
-        delay(1000L)
+        delay(800L)
 
-        // 5. Xác minh lại trên màn hình chính: Bắt buộc phải là 100%
-        val verifyShot = takeScreenBitmapSafely() ?: return false
-        val active100 = fodderScanner.isBpProtection100PercentActive(verifyShot)
+        // Nếu popup vẫn chưa đóng, chạm Áp dụng thêm một lần nữa
+        val checkClosedShot = takeScreenBitmapSafely()
+        if (checkClosedShot != null && fodderScanner.isBpPopupOpen(checkClosedShot)) {
+            performHumanTap(applyBtn)
+            delay(800L)
+        }
+
+        // 6. Xác minh lại trên màn hình chính: Bắt buộc phải là 100% (kiểm tra lặp lại tới 3 lần để đợi animation đóng popup)
+        var active100 = false
+        for (poll in 1..3) {
+            val verifyShot = takeScreenBitmapSafely()
+            if (verifyShot != null && fodderScanner.isBpProtection100PercentActive(verifyShot)) {
+                active100 = true
+                break
+            }
+            delay(400L)
+        }
+
         if (active100) {
             updateStatus("🛡️ Đã kích hoạt bảo vệ cấp độ nâng BP (100%) thành công!")
             return true

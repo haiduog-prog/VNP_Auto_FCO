@@ -590,6 +590,67 @@ class FodderSafetyScanner(context: Context) {
     }
 
     /**
+     * Kiểm tra xem popup/bottom sheet cài đặt bảo vệ BP có đang mở hay không.
+     * Dựa trên nền sáng (trắng/xám nhạt) đặc trưng của popup sheet (y: 0.72..0.75, x: 0.30..0.70).
+     */
+    fun isBpPopupOpen(bitmap: Bitmap): Boolean {
+        val soft = ensureSoftware(bitmap)
+        val w = soft.width
+        val h = soft.height
+        val y1 = (0.72f * h).roundToInt().coerceIn(0, h - 1)
+        val y2 = (0.75f * h).roundToInt().coerceIn(y1, h - 1)
+        val x1 = (0.30f * w).roundToInt().coerceIn(0, w - 1)
+        val x2 = (0.70f * w).roundToInt().coerceIn(x1, w - 1)
+        var lightPixelCount = 0
+        var totalSampled = 0
+        for (y in y1..y2 step 4) {
+            for (x in x1..x2 step 4) {
+                totalSampled++
+                val p = soft.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r > 200 && g > 200 && b > 200) {
+                    lightPixelCount++
+                }
+            }
+        }
+        return totalSampled > 0 && (lightPixelCount.toFloat() / totalSampled) > 0.70f
+    }
+
+    /**
+     * Kiểm tra xem trong popup cài đặt bảo vệ BP tỷ lệ đã đạt 100% hay chưa.
+     * Sử dụng 2 lớp xác thực:
+     * 1. Đọc OCR vùng hiển thị số phần trăm (x: 0.65..0.88, y: 0.755..0.800) phải chứa "100".
+     * 2. Quét biểu tượng nút mũi tên phải ► (x: 0.89..0.93, y: 0.765..0.792): khi đạt 100%, nút bị disable và chuyển sang màu xám nhạt (không còn pixel tối màu r,g,b < 140).
+     */
+    suspend fun isBpPopupAt100Percent(popupBitmap: Bitmap): Boolean {
+        val text = readRegion(popupBitmap, 0.65f, 0.755f, 0.88f, 0.800f).replace(" ", "")
+        if (text.contains("100")) return true
+
+        val soft = ensureSoftware(popupBitmap)
+        val w = soft.width
+        val h = soft.height
+        val x1 = (0.89f * w).roundToInt().coerceIn(0, w - 1)
+        val x2 = (0.93f * w).roundToInt().coerceIn(x1, w - 1)
+        val y1 = (0.765f * h).roundToInt().coerceIn(0, h - 1)
+        val y2 = (0.792f * h).roundToInt().coerceIn(y1, h - 1)
+        var darkPixelCount = 0
+        for (y in y1..y2 step 2) {
+            for (x in x1..x2 step 2) {
+                val p = soft.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r < 140 && g < 140 && b < 140) {
+                    darkPixelCount++
+                }
+            }
+        }
+        return darkPixelCount < 50
+    }
+
+    /**
      * Đếm số lượng ô phôi còn trống (từ 0 đến 5 ô) trên màn hình nâng cấp hoặc trong bảng chọn phôi.
      * Tọa độ 5 ô chuẩn hóa theo chiều ngang: X = [0.184, 0.342, 0.500, 0.658, 0.816]
      * Nếu bảng chọn phôi (Tab 1/3) đang mở: Y = 0.290 * screenH

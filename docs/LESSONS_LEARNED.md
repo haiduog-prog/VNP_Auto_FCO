@@ -234,3 +234,31 @@ Mọi thay đổi liên quan đến luồng điều khiển, OCR hoặc tọa đ
    - Đảm bảo delay an toàn 160ms sau khi set `View.INVISIBLE` cho Menu Nổi để SurfaceFlinger kịp tổng hợp khung hình game sạch bên dưới, tránh việc panel cài đặt che mất vị trí huy hiệu thẻ.
 
 
+### 8.3. Bài Học Về Cài Đặt Ban Đầu Bảo Vệ BP Khi Thẻ Vừa Đạt Cấp Mới (Initial BP Protection Setup & 10-Step Increment)
+
+* **Hiện tượng trong video người dùng (`Screen_recording_20261016_113307.mp4`)**:
+  - Khi bắt đầu chạy auto nâng cấp lần đầu tiên cho thẻ J. Stones (+12) hoặc ngay sau khi nâng cấp thành công lên cấp mới (+11 -> +12), bot mở popup cài đặt bảo vệ BP, nhưng chỉ đẩy tỉ lệ lên được 90% (thay vì 100%). Sau khi đóng popup, bot lập tức dừng lại với cảnh báo Fail-Safe:
+    `"Dừng: Bảo vệ BP chưa đạt 100% cho thẻ +12. Dừng lại để bảo vệ thẻ an toàn!"`.
+  - Khi người dùng bấm lại nút "CHẠY TỰ ĐỘNG" lần thứ hai thì bot đẩy tiếp lên 100% và chu trình nâng cấp chạy hoàn hảo suốt 2 phút tiếp theo.
+
+* **Nguyên nhân cốt lõi**:
+  1. **Xuất phát điểm 0%**: Khi thẻ chưa từng được cài đặt bảo vệ bằng BP (trạng thái hiển thị *"Không sử dụng"*), tỉ lệ xuất phát trong popup là **0%** (chứ không phải 10%).
+  2. **10 bước tăng dần**: Mỗi lần bấm nút mũi tên phải ► chỉ tăng đúng 10%. Để tăng từ 0% lên 100%, game yêu cầu chính xác 10 lần bấm:
+     $$0\% \xrightarrow{1} 10\% \xrightarrow{2} 20\% \xrightarrow{3} 30\% \xrightarrow{4} 40\% \xrightarrow{5} 50\% \xrightarrow{6} 60\% \xrightarrow{7} 70\% \xrightarrow{8} 80\% \xrightarrow{9} 90\% \xrightarrow{10} 100\%$$
+  3. **Thiếu 1 lần chạm trong code cũ**: Code cũ chỉ thực hiện `repeat(9)` vì nhầm lẫn rằng game khởi điểm ở 10%. Do đó, với thẻ mới bắt đầu từ 0%, 9 lần chạm chỉ đạt 90%!
+  4. **Fail-Safe hoạt động đúng thiết kế**: Sau khi bấm Áp dụng, hệ thống quét màn hình chính thấy hiển thị `(90%)` chứ không phải `(100%)` nên bot kích hoạt cơ chế dừng khẩn cấp để ngăn chặn rủi ro tụt cấp thẻ của người dùng.
+  5. **Tại sao lần thứ 2 chạy được**: Ở lần 2, do lần 1 đã lưu mức 90%, bot chỉ cần thêm 1 lần bấm là chạm trần 100% (và các lần bấm còn lại bị chặn an toàn ở trần 100%).
+
+* **Giải pháp khắc phục triệt để**:
+  1. **Tăng số lần chạm lên 14 lần (`repeat(14)`)**:
+     - Do game tự động khóa (disable) nút mũi tên phải ► khi đã đạt trần 100%, việc thực hiện 14 lần bấm (với độ trễ 130ms) đảm bảo đạt 100% từ bất kỳ mức xuất phát nào (kể cả 0%) và bù trừ hoàn hảo hiện tượng giật lag khung hình.
+  2. **Nhận diện trạng thái mở của Popup Sheet (`isBpPopupOpen`)**:
+     - Phân tích độ sáng trung bình vùng sheet ($y = 0.72..0.75, x = 0.30..0.70$): popup sheet có nền trắng/xám sáng ($R,G,B > 200$) chiếm $> 70\%$ diện tích, phân biệt tuyệt đối với nền tối ($R,G,B < 60$) của màn hình nâng cấp chính.
+  3. **Xác thực 2 lớp ngay trong Popup trước khi Áp dụng (`isBpPopupAt100Percent`)**:
+     - **Lớp 1 (OCR)**: Quét vùng hiển thị số phần trăm ($x = 0.65..0.88, y = 0.755..0.800$) đảm bảo chứa chuỗi `"100"`.
+     - **Lớp 2 (Pixel trạng thái nút)**: Quét biểu tượng mũi tên phải ► ($x = 0.89..0.93, y = 0.765..0.792$). Khi đã đạt 100%, mũi tên bị mờ sang màu xám nhạt (không còn pixel tối màu $R,G,B < 140$).
+  4. **Tự động sửa lỗi & Hủy an toàn**:
+     - Nếu sau 14 lần chạm mà popup vẫn chưa đạt 100%, bot tự động chạm thêm 6 lần nữa.
+     - Nếu vẫn không đạt 100%, bot chạm ra ngoài ($x=0.5, y=0.3$) để đóng popup mà **KHÔNG bấm Áp dụng**, ngăn chặn việc vô tình lưu mức 90% vào game.
+  5. **Polling xác minh sau Áp dụng**:
+     - Cho phép vòng lặp kiểm tra tối đa 3 lần (mỗi lần cách nhau 400ms) trên màn hình chính để chờ animation đóng popup hoàn tất trước khi đưa ra quyết định.
