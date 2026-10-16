@@ -876,9 +876,9 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 if (!performBulkBuyFodder(w, h, needed, minOvr, currentMaxOvr)) return false
                 if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
                 val updatedMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
-                totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 5)
+                totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 8)
             } else {
-                val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 5)
+                val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 8)
                 totalSelected += fromStock
 
                 var currentShot = takeScreenBitmapSafely() ?: return false
@@ -907,7 +907,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     delay(600L)
                     if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
                     val maxAfterBuy = config.getMaxFodderOvr(minOvr).coerceAtLeast(maxBeforeBuy)
-                    val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxAfterBuy, 5)
+                    val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxAfterBuy, 8)
                     totalSelected += fromBuy
                 }
             }
@@ -976,13 +976,18 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         neededFodder: Int,
         minAllowedOvr: Int,
         maxAllowedOvr: Int,
-        maxScrolls: Int
+        maxSearchScrolls: Int = 8
     ): Int {
         var selectedCount = 0
-        var scrollAttempt = 0
+        var searchScrollAttempt = 0
+        var navScrollAttempt = 0
+        val maxNavScrolls = 25
         var switchedToOvrAsc = false
+        var prevMinVis: Int? = null
+        var prevMaxVis: Int? = null
+        var consecutiveNoChangeCount = 0
 
-        while (fodderWorkActive() && selectedCount < neededFodder && scrollAttempt <= maxScrolls) {
+        while (fodderWorkActive() && selectedCount < neededFodder && searchScrollAttempt <= maxSearchScrolls && navScrollAttempt <= maxNavScrolls) {
             val listShot = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
             if (fodderReady(listShot) || fodderScanner.countEmptyFodderSlots(listShot) == 0) return selectedCount
 
@@ -993,6 +998,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 maxBpAllowed = config.maxFodderBp
             )
 
+            // 1. Nếu có hàng phôi hợp lệ an toàn trên màn hình -> chọn ngay
             if (scanReport.safeRows.isNotEmpty()) {
                 val sortedRows = scanReport.safeRows.sortedWith(compareBy({ it.ovr }, { it.priceBp }))
                 for (row in sortedRows) {
@@ -1017,6 +1023,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             if (selectedCount >= neededFodder) break
             if (scanReport.safeRows.isNotEmpty()) continue
 
+            // 2. Chuyển sang sắp xếp tăng dần OVR ▲ nếu đang là OVR ▼
             if (scanReport.isDescendingOrder && !switchedToOvrAsc) {
                 switchedToOvrAsc = true
                 updateStatus("🔄 Đang chuyển sắp xếp sang OVR ▲ để hiện phôi...")
@@ -1030,29 +1037,49 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
             val minVis = scanReport.minVisibleOvr
             val maxVis = scanReport.maxVisibleOvr
+
+            // Kiểm tra xem danh sách có còn cuộn được không (phát hiện chạm đáy hoặc chạm đỉnh)
+            if (minVis != null && maxVis != null && minVis == prevMinVis && maxVis == prevMaxVis) {
+                consecutiveNoChangeCount++
+                if (consecutiveNoChangeCount >= 2) {
+                    updateStatus("📦 Đã cuộn hết danh sách kho sở hữu (OVR $minVis..$maxVis).")
+                    break
+                }
+            } else {
+                consecutiveNoChangeCount = 0
+            }
+            prevMinVis = minVis
+            prevMaxVis = maxVis
+
+            // 3. Nếu danh sách đang ở OVR quá cao (> maxAllowedOvr) -> Cuộn lên nhanh
             if (minVis != null && minVis > maxAllowedOvr) {
-                scrollAttempt++
-                if (scrollAttempt <= maxScrolls) {
-                    updateStatus("🔼 Danh sách đang ở OVR $minVis > $maxAllowedOvr -> Cuộn lên về OVR nhỏ hơn...")
-                    performFodderListScrollUp(screenW, screenH)
-                    delay(randomJitterDelay(1050L))
+                navScrollAttempt++
+                if (navScrollAttempt <= maxNavScrolls) {
+                    updateStatus("🔼 Danh sách đang ở OVR $minVis > $maxAllowedOvr -> Cuộn lên về OVR nhỏ hơn ($navScrollAttempt/$maxNavScrolls)...")
+                    performFodderListFastScrollUp(screenW, screenH)
+                    delay(randomJitterDelay(700L))
+                } else {
+                    updateStatus("⚠️ Đã cuộn lên $maxNavScrolls lần mà chưa về OVR <= $maxAllowedOvr.")
+                    break
                 }
                 continue
             }
 
+            // 4. Nếu danh sách đang ở OVR quá thấp (< minAllowedOvr) -> CUỘN NHANH XUỐNG DƯỚI (Fast-Forward)
             if (maxVis != null && maxVis < minAllowedOvr) {
-                scrollAttempt++
-                if (scrollAttempt <= maxScrolls) {
-                    updateStatus("🔽 Danh sách đang ở OVR $maxVis < $minAllowedOvr -> Cuộn xuống về OVR lớn hơn...")
-                    performFodderListScrollDown(screenW, screenH)
-                    delay(randomJitterDelay(1050L))
+                navScrollAttempt++
+                if (navScrollAttempt <= maxNavScrolls) {
+                    updateStatus("🔽 Đang ở OVR $maxVis (cần $minAllowedOvr..$maxAllowedOvr) -> Lướt nhanh xuống dưới ($navScrollAttempt/$maxNavScrolls)...")
+                    performFodderListFastScrollDown(screenW, screenH)
+                    delay(randomJitterDelay(650L))
+                } else {
+                    updateStatus("⚠️ Đã lướt qua $maxNavScrolls trang mà chưa tới OVR $minAllowedOvr.")
+                    break
                 }
                 continue
             }
 
-            // Nếu danh sách đã sắp xếp tăng dần OVR ▲ và tầm nhìn hiện tại đã bao quát qua dải OVR hợp lệ
-            // (có thẻ <= minAllowedOvr ở phía trên và thẻ >= maxAllowedOvr ở phía dưới), mà không còn thẻ an toàn nào chưa chọn
-            // -> Kho đã hết sạch phôi trong dải này, thoát sớm để sang chợ mua thay vì cuộn vô ích.
+            // 5. Nếu danh sách đã bao quát qua dải OVR hợp lệ mà không có thẻ nào
             if (!scanReport.isDescendingOrder && minVis != null && maxVis != null &&
                 minVis <= minAllowedOvr && maxVis >= maxAllowedOvr && scanReport.safeRows.isEmpty()
             ) {
@@ -1060,11 +1087,12 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 break
             }
 
-            scrollAttempt++
-            if (scrollAttempt <= maxScrolls) {
-                updateStatus("🔎 Đã chọn $selectedCount/$neededFodder phôi. Cuộn tìm phôi ($scrollAttempt/$maxScrolls)...")
+            // 6. Đang trong vùng OVR hợp lệ nhưng màn hình hiện tại hết thẻ safe -> Cuộn tìm tiếp cẩn thận
+            searchScrollAttempt++
+            if (searchScrollAttempt <= maxSearchScrolls) {
+                updateStatus("🔎 Đã chọn $selectedCount/$neededFodder phôi. Cuộn tìm tiếp ($searchScrollAttempt/$maxSearchScrolls)...")
                 performFodderListScrollDown(screenW, screenH)
-                delay(randomJitterDelay(1050L))
+                delay(randomJitterDelay(900L))
             }
         }
         return selectedCount
@@ -1278,7 +1306,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                                         if (ownedShot != null) {
                                             val stillNeeded = neededFodderBatch(ownedShot)
                                             if (stillNeeded > 0) {
-                                                selectSafeFodderInOwnedTab(screenW, screenH, stillNeeded, minOvr, currentMaxOvr, 3)
+                                                selectSafeFodderInOwnedTab(screenW, screenH, stillNeeded, minOvr, currentMaxOvr, 8)
                                                 val afterCheck = requireScreen(UpgradeScreen.OWNED_FODDER)
                                                 if (afterCheck != null && (fodderReady(afterCheck) || fodderScanner.countEmptyFodderSlots(afterCheck) == 0)) {
                                                     updateStatus("✅ Đã chọn đủ phôi từ kho sau khi nâng trần OVR lên $currentMaxOvr!")
@@ -1555,14 +1583,49 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 return@suspendCancellableCoroutine
             }
             val x = 0.50f * screenW
-            val startY = 0.77f * screenH
-            val endY = 0.58f * screenH
+            val startY = 0.78f * screenH
+            val endY = 0.55f * screenH
             val path = Path().apply {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 520L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 380L))
+                .build()
+
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+            if (!dispatched && cont.isActive) {
+                cont.resume(false)
+            }
+        }
+
+    private suspend fun performFodderListFastScrollDown(screenW: Int, screenH: Int): Boolean =
+        suspendCancellableCoroutine { cont ->
+            if (!isGameForeground()) {
+                cont.resume(false)
+                return@suspendCancellableCoroutine
+            }
+            val x = 0.50f * screenW
+            val startY = 0.85f * screenH
+            val endY = 0.48f * screenH
+            val path = Path().apply {
+                moveTo(x, startY)
+                lineTo(x, endY)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
                 .build()
 
             val dispatched = dispatchGesture(
@@ -1590,14 +1653,49 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 return@suspendCancellableCoroutine
             }
             val x = 0.50f * screenW
-            val startY = 0.58f * screenH
-            val endY = 0.77f * screenH
+            val startY = 0.55f * screenH
+            val endY = 0.78f * screenH
             val path = Path().apply {
                 moveTo(x, startY)
                 lineTo(x, endY)
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 520L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 380L))
+                .build()
+
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+            if (!dispatched && cont.isActive) {
+                cont.resume(false)
+            }
+        }
+
+    private suspend fun performFodderListFastScrollUp(screenW: Int, screenH: Int): Boolean =
+        suspendCancellableCoroutine { cont ->
+            if (!isGameForeground()) {
+                cont.resume(false)
+                return@suspendCancellableCoroutine
+            }
+            val x = 0.50f * screenW
+            val startY = 0.48f * screenH
+            val endY = 0.85f * screenH
+            val path = Path().apply {
+                moveTo(x, startY)
+                lineTo(x, endY)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
                 .build()
 
             val dispatched = dispatchGesture(

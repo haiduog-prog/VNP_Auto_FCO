@@ -262,3 +262,51 @@ Mọi thay đổi liên quan đến luồng điều khiển, OCR hoặc tọa đ
      - Nếu vẫn không đạt 100%, bot chạm ra ngoài ($x=0.5, y=0.3$) để đóng popup mà **KHÔNG bấm Áp dụng**, ngăn chặn việc vô tình lưu mức 90% vào game.
   5. **Polling xác minh sau Áp dụng**:
      - Cho phép vòng lặp kiểm tra tối đa 3 lần (mỗi lần cách nhau 400ms) trên màn hình chính để chờ animation đóng popup hoàn tất trước khi đưa ra quyết định.
+
+---
+
+## 9. Bài Học Về Điều Hướng Tìm Phôi Trong Kho Sở Hữu (Fast-Forward Navigation vs Granular Search)
+
+### 9.1. Hiện tượng trong video người dùng (Screen_recording_20261016_130741.mp4)
+* **Bối cảnh**: Thẻ chính đang nâng cấp là D. Raum (+12, OVR 121), dải phôi cần tìm là OVR 121..121, trần giá 10M BP.
+* **Tình huống**:
+  - Trong kho người dùng đã sắp xếp tăng dần theo OVR ▲, danh sách xuất phát từ OVR 107.
+  - Phía dưới OVR 118, người dùng có sẵn hơn 10 thẻ phôi OVR 121 giá rẻ an toàn (Raúl 3.54M, Ronaldo 3.57M, Ronaldinho 3.56M, Morientes 3.61M, W. Anton 6.23M, F. Nmecha 4.35M... đều < 10M BP).
+  - Tuy nhiên bot chỉ cuộn 5 lần ngắn (107 -> 116 -> 117 -> 117 -> 118), rồi dừng cuộn, kết luận kho hết phôi và tự động chuyển sang tab Mua số lượng lớn trên chợ để đặt mua 5 phôi OVR 121.
+
+### 9.2. Nguyên nhân cốt lõi (Root Cause)
+1. **Gộp chung biến đếm cuộn (Navigation vs Search Collision)**:
+   - Trong hàm selectSafeFodderInOwnedTab, biến scrollAttempt được dùng chung cho cả việc lướt tới vùng OVR hợp lệ (maxVis < minAllowedOvr) lẫn tìm thẻ an toàn trong dải.
+   - Giới hạn cứng maxScrolls = 5 là quá nhỏ đối với tài khoản có nhiều phôi cấp thấp nằm phía trên.
+2. **Cử chỉ cuộn chậm và ngắn (Slow Crawl Gesture)**:
+   - Cử chỉ vuốt cũ từ 0.77h lên 0.58h chỉ dài 0.19h (~590px trên S25+), thời lượng 520ms, mỗi lần vuốt chỉ dịch chuyển được 3–4 hàng thẻ.
+   - Do đó, sau 5 lần vuốt, bot chỉ lướt qua được ~20 thẻ (từ OVR 107 mới lên tới 118). Đến lần thứ 6, điều kiện scrollAttempt <= maxScrolls bị vi phạm, bot bỏ cuộc khi chỉ còn cách dải OVR 121 đúng 1 nhịp lướt.
+
+### 9.3. Kiến trúc giải pháp tối ưu
+1. **Phân tách rạch ròi 2 chế độ cuộn**:
+   - **Lướt nhanh chuyển vùng (
+avScrollAttempt, trần 25 lần)**: Dành riêng cho việc lướt nhanh (fast-forward) đến dải OVR hợp lệ khi toàn bộ màn hình đang ở OVR quá thấp (maxVis < minAllowedOvr) hoặc OVR quá cao (minVis > maxAllowedOvr).
+   - **Tìm kiếm cẩn thận (searchScrollAttempt, trần 8 lần)**: Dành cho việc tìm thêm các thẻ an toàn khi đã nằm trong dải OVR mục tiêu.
+2. **Cử chỉ lướt quán tính cực nhanh (Fast Flick Gesture - performFodderListFastScrollDown)**:
+   - Vuốt dứt khoát từ 0.85h lên 0.48h (biên độ 0.37h ~ 1150px) với thời lượng chỉ 260ms (giảm từ 520ms) và settle delay 650ms.
+   - Tạo lực quán tính (momentum flick) nhảy vọt qua 8–12 thẻ mỗi lần vuốt, lướt qua 40 thẻ chỉ trong 3–4 nhịp vuốt (~5–6 giây).
+3. **Phát hiện chạm đáy thông minh (End-of-List Detection)**:
+   - So sánh minVis và maxVis giữa 2 lần cuộn liên tiếp. Nếu không có bất kỳ thay đổi nào trong 2 lần liên tục (consecutiveNoChangeCount >= 2), kết luận danh sách kho đã chạm đáy thực sự và dừng cuộn an toàn.
+4. **Dừng sớm khi vượt dải OVR (Ascending Early Exit)**:
+   - Khi danh sách sắp xếp tăng dần OVR ▲ mà minVis > maxAllowedOvr và không còn thẻ an toàn, dừng ngay lập tức vì tất cả thẻ bên dưới chắc chắn có OVR cao hơn dải yêu cầu.
+
+### 9.4. Kết quả kiểm thử thực tế trên thiết bị Samsung Galaxy S25+
+* **Logcat ghi nhận trực tiếp**:
+  `	ext
+  10-16 13:44:27.198: 🔽 Đang ở OVR 107 (cần 121..121) -> Lướt nhanh xuống dưới (1/25)...
+  10-16 13:44:28.758: 🔽 Đang ở OVR 116 (cần 121..121) -> Lướt nhanh xuống dưới (2/25)...
+  10-16 13:44:30.435: 🔽 Đang ở OVR 118 (cần 121..121) -> Lướt nhanh xuống dưới (3/25)...
+  10-16 13:44:31.814: 🔽 Đang ở OVR 120 (cần 121..121) -> Lướt nhanh xuống dưới (4/25)...
+  10-16 13:44:33.330: 🛡️ Chọn phôi 0/5: OVR 121 (3.54M) - Né: 17.3M, 118M
+  10-16 13:44:34.601: 🛡️ Chọn phôi 1/5: OVR 121 (3.54M)
+  10-16 13:44:35.936: 🛡️ Chọn phôi 2/5: OVR 121 (3.57M)
+  10-16 13:44:37.443: 🛡️ Chọn phôi 3/5: OVR 121 (3.61M)
+  10-16 13:44:38.854: 🛡️ Chọn phôi 4/5: OVR 121 (3.84M)
+  10-16 13:44:40.161: Đủ thanh/phôi. Test dừng tại bảng chọn, chưa nâng cấp.
+  `
+* **Thời gian đáp ứng**: Chỉ mất 4 nhịp lướt (~6 giây) từ OVR 107 xuống thẳng 121, chọn đầy đủ 5 phôi an toàn có giá rẻ nhất, đạt FULL 5 VẠCH XANH LÁ (100%), không mua phôi ngoài chợ.
