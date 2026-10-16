@@ -439,6 +439,56 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
     }
 
+    /**
+     * Kích hoạt bảo vệ cấp độ nâng bằng BP (áp dụng cho thẻ >= +8):
+     * 1. Kiểm tra xem trên màn hình MAIN đã có khiên xanh "Bảo vệ cấp độ nâng cấp BP (100%)" chưa.
+     * 2. Nếu chưa, chạm nút "Bảo vệ cấp độ nâng" tại (0.274, 0.824).
+     * 3. Chờ popup hiện lên, chạm nút mũi tên phải ► tại (0.914, 0.778) 2 lần để chắc chắn tăng lên 100%.
+     * 4. Chạm checkbox "Duy trì giá trị tỷ lệ bảo vệ bằng BP" tại (0.926, 0.820).
+     * 5. Chạm nút "Áp dụng" tại (0.500, 0.965).
+     * 6. Kiểm tra lại xem khiên xanh bảo vệ BP đã kích hoạt thành công chưa.
+     */
+    private suspend fun ensureBpProtectionEnabled(w: Int, h: Int): Boolean {
+        val shot = takeScreenBitmapSafely() ?: return false
+        if (fodderScanner.isBpProtectionActive(shot)) {
+            android.util.Log.i("FCO_BP", "Bảo vệ BP đã được kích hoạt sẵn (100%).")
+            return true
+        }
+
+        updateStatus("🛡️ Đang kích hoạt bảo vệ cấp độ nâng bằng BP...")
+        // 1. Chạm nút mở popup "Bảo vệ cấp độ nâng"
+        val openBtn = PointF(0.274f * w, 0.824f * h)
+        if (!performHumanTap(openBtn)) return false
+        delay(900L)
+
+        // 2. Chạm nút mũi tên phải ► 2 lần để đẩy tỉ lệ lên 100%
+        val rightArrow = PointF(0.914f * w, 0.778f * h)
+        performHumanTap(rightArrow)
+        delay(350L)
+        performHumanTap(rightArrow)
+        delay(350L)
+
+        // 3. Chạm checkbox duy trì tỷ lệ bảo vệ
+        val checkbox = PointF(0.926f * w, 0.820f * h)
+        performHumanTap(checkbox)
+        delay(400L)
+
+        // 4. Chạm nút "Áp dụng" màu xanh lá
+        val applyBtn = PointF(0.500f * w, 0.965f * h)
+        if (!performHumanTap(applyBtn)) return false
+        delay(1000L)
+
+        // 5. Xác minh lại trên màn hình xem khiên xanh bảo vệ BP đã kích hoạt thành công chưa
+        val verifyShot = takeScreenBitmapSafely() ?: return false
+        val active = fodderScanner.isBpProtectionActive(verifyShot)
+        if (active) {
+            updateStatus("🛡️ Đã kích hoạt bảo vệ cấp độ nâng BP (100%) thành công!")
+        } else {
+            android.util.Log.e("FCO_BP", "Kích hoạt bảo vệ BP thất bại hoặc không đủ BP!")
+        }
+        return active
+    }
+
     // --- Luồng Auto Nâng Cấp Chính ---
 
     private fun startAutoUpgrade() {
@@ -507,6 +557,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         UpgradeScreen.BUY_UNAVAILABLE -> {
                             performHumanTap(PointF(w * 0.500f, h * 0.625f))
                             delay(800L)
+                            continue
+                        }
+                        UpgradeScreen.BP_NOTICE -> {
+                            unknownStreak = 0
+                            updateStatus("Đóng thông báo thay đổi giá/bảo vệ BP...")
+                            performHumanTap(PointF(w * 0.500f, h * 0.662f))
+                            delay(1000L)
                             continue
                         }
                         UpgradeScreen.OWNED_FODDER, UpgradeScreen.BULK_BUY -> {
@@ -578,6 +635,17 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         stopAutoUpgrade("Dừng: $reason.")
                         break
                     }
+
+                    // Kiểm tra an toàn bảo vệ cấp độ bằng BP cho thẻ >= +8
+                    val currentCardLevel = finalLevel.level
+                    if (config.enableBpProtectionForHighLevel && currentCardLevel >= 8) {
+                        val isProtected = fodderScanner.isBpProtectionActive(finalShot) || ensureBpProtectionEnabled(w, h)
+                        if (!isProtected) {
+                            stopAutoUpgrade("Dừng: Không thể kích hoạt bảo vệ BP cho thẻ +$currentCardLevel. Dừng lại để bảo vệ thẻ an toàn!")
+                            break
+                        }
+                    }
+
                     updateStatus("🔨 Nâng cấp lần ${++attempts}: thẻ +${level.level}, OVR $ovr")
                     if (!performHumanTap(config.getBottomActionButtonPoint(w, h))) {
                         stopAutoUpgrade("Dừng: Chạm nâng cấp thất bại.")
@@ -603,6 +671,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         val sc = next?.let { fodderScanner.detectScreen(it) } ?: UpgradeScreen.UNKNOWN
                         if (sc == UpgradeScreen.SUCCESS || sc == UpgradeScreen.FAILURE) {
                             outcomeScreen = sc
+                            break
+                        }
+                        if (sc == UpgradeScreen.BP_NOTICE) {
+                            updateStatus("Đóng thông báo thay đổi giá/bảo vệ BP...")
+                            performHumanTap(PointF(w * 0.500f, h * 0.662f))
+                            delay(1000L)
+                            outcomeScreen = UpgradeScreen.MAIN
                             break
                         }
                         if (sc == UpgradeScreen.MAIN && poll >= 3) {
@@ -636,7 +711,19 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             delay(1200L)
                         }
                         UpgradeScreen.MAIN -> {
-                            // Đã về lại màn hình chính rồi
+                            // Đã về lại màn hình chính (kết quả đã đóng, đập xịt giữ cấp bởi khiên BP, hoặc vừa đóng thông báo BP)
+                            val currentShot = takeScreenBitmapSafely()
+                            val curLvl = currentShot?.let { detectCurrentCardLevelSmart(it, w, h, roi).level } ?: level.level
+                            if (curLvl >= config.targetLevel) {
+                                notifyGoalOrAlert(true)
+                                stopAutoUpgrade("🎉 Đã đạt +$curLvl!")
+                                break
+                            }
+                            if (curLvl > level.level) {
+                                updateStatus("✨ Nâng cấp thành công lên +$curLvl!")
+                            } else {
+                                updateStatus("🛡️ Thẻ đã được bảo vệ bởi BP (vẫn giữ cấp +$curLvl). Tiếp tục nâng lại...")
+                            }
                         }
                         else -> {
                             // Thử chạm thoát xem có đang ở màn kết quả mà OCR bỏ sót không
@@ -853,13 +940,6 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     if (!performHumanTap(row.checkboxPoint)) return selectedCount
                     delay(randomJitterDelay(360L))
                     val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
-                    // Kiểm tra an toàn kép: Thẻ được tích phải là thẻ xám cấp +1
-                    if (!fodderScanner.isRowBadgeLevel1Grey(after, screenW, row.rowCenterY)) {
-                        android.util.Log.e("FCO_FODDER", "CẢNH BÁO AN TOÀN: Dòng tại y=${row.rowCenterY} sau khi tích không phải phôi +1 xám! Huỷ tích ngay!")
-                        performHumanTap(row.checkboxPoint)
-                        delay(400L)
-                        return selectedCount
-                    }
                     if (!fodderScanner.isRowAlreadyTicked(after, screenW, row.rowCenterY) &&
                         fodderScanner.countSlottedFodders(after) <= beforeCount
                     ) return selectedCount

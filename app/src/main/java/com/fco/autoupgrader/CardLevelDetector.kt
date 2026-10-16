@@ -380,13 +380,13 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         val prefixMatch = Regex("""(?i)(?:LV|\+)\s*(\d{1,2})""").find(text)
         if (prefixMatch != null) {
             val num = prefixMatch.groupValues[1].toIntOrNull()
-            if (num != null && num in 1..12) return num
+            if (num != null && num in 1..13) return num
         }
-        // 2. Số độc lập từ 1..12
-        val wordMatch = Regex("""\b(1[0-2]|[1-9])\b""").find(text)
+        // 2. Số độc lập từ 1..13
+        val wordMatch = Regex("""\b(1[0-3]|[1-9])\b""").find(text)
         if (wordMatch != null) {
             val num = wordMatch.groupValues[1].toIntOrNull()
-            if (num != null && num in 1..12) return num
+            if (num != null && num in 1..13) return num
         }
         // 3. Chuẩn hóa thay thế các ký tự hay bị nhận nhầm
         val stripped = text.uppercase()
@@ -399,7 +399,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
             .replace("|", "1")
             .replace("S", "5")
             .replace("B", "8")
-        val fallbackMatch = Regex("""(?<!\d)\+?(1[0-2]|[1-9])(?!\d)""").find(stripped)
-        return fallbackMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 12)
+        val fallbackMatch = Regex("""(?<!\d)\+?(1[0-3]|[1-9])(?!\d)""").find(stripped)
+        return fallbackMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 13)
     }
 }

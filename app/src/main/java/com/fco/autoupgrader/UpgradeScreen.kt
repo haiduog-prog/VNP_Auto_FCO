@@ -4,7 +4,8 @@ import java.text.Normalizer
 
 enum class UpgradeScreen {
     MAIN, OWNED_FODDER, BULK_BUY, SUCCESS, FAILURE,
-    UPGRADE_CONFIRM, BUY_CONFIRM, BUY_RESULT, BUY_UNAVAILABLE, UNKNOWN;
+    UPGRADE_CONFIRM, BUY_CONFIRM, BUY_RESULT, BUY_UNAVAILABLE,
+    BP_NOTICE, UNKNOWN;
 
     companion object {
         fun fromText(raw: String): UpgradeScreen {
@@ -16,6 +17,7 @@ enum class UpgradeScreen {
                 ("muathatbai" in compact || "thatbai" in compact) && ("khongcocauthu" in compact || "dieukienhientai" in compact) -> BUY_UNAVAILABLE
                 "ket qua mua so luong lon" in text || "chieu mo thanh cong" in text || "tong so tien chieu mo" in text || "chieumo" in compact -> BUY_RESULT
                 "xac nhan mua so luong lon" in text -> BUY_CONFIRM
+                "gia cua cau thu da thay doi" in text || "bao ve nang cap bang bp" in text || ("kiem tra lai so bp" in text && "xac nhan" in text) -> BP_NOTICE
                 "nangcapthatbai" in compact || ("thatbai" in compact && "mua" !in compact && "khongcocauthu" !in compact && "chieumo" !in compact) -> FAILURE
                 "cham de thoat" in text && "that bai" in text -> FAILURE
                 "nangcapthanhcong" in compact || ("thanhcong" in compact && "mua" !in compact && "chieumo" !in compact && "chieu mo" !in text && "xacsuat" !in compact && "baove" !in compact && "tangti" !in compact && "tangty" !in compact) -> SUCCESS

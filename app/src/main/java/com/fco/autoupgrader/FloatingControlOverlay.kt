@@ -345,7 +345,7 @@ class FloatingControlOverlay(
             textSizeSp = 11.5f,
             marginEndDp = 6
         ) {
-            val next = if (config.targetLevel >= 8) 2 else config.targetLevel + 1
+            val next = if (config.targetLevel >= 13) 2 else config.targetLevel + 1
             config.targetLevel = next
             (it as Button).text = "🎯 Đích dừng: +$next"
             updateStatus("Đã chọn dừng ngay khi thẻ lên: +$next")
@@ -460,7 +460,33 @@ class FloatingControlOverlay(
         buyRow.addView(testBuyNowBtn)
         cfgBox.addView(buyRow)
 
-        // Hàng công cụ phụ: Chỉnh Vị Trí Tâm & Học Mẫu Số (+1..+8)
+        // Hàng 4: Bảo vệ cấp độ bằng BP khi đập >= +8
+        val bpProtRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        val bpProtBtn = makeLargeGridButton(
+            textStr = if (config.enableBpProtectionForHighLevel) "🛡️ Bảo vệ BP (>=+8): BẬT" else "🛡️ Bảo vệ BP (>=+8): TẮT",
+            bgHex = if (config.enableBpProtectionForHighLevel) "#238636" else "#6E7681",
+            heightDp = 33,
+            textSizeSp = 11.5f,
+            marginEndDp = 0
+        ) {
+            config.enableBpProtectionForHighLevel = !config.enableBpProtectionForHighLevel
+            val isOn = config.enableBpProtectionForHighLevel
+            (it as Button).text = if (isOn) "🛡️ Bảo vệ BP (>=+8): BẬT" else "🛡️ Bảo vệ BP (>=+8): TẮT"
+            it.background = createRoundedBg(if (isOn) "#238636" else "#6E7681", 10)
+            updateStatus("Bảo vệ BP (thẻ >= +8): " + if (isOn) "BẬT (Bắt buộc bật 100% trước khi đập)" else "TẮT")
+        }
+        bpProtRow.addView(bpProtBtn)
+        cfgBox.addView(bpProtRow)
+
+        // Hàng công cụ phụ: Chỉnh Vị Trí Tâm & Học Mẫu Số (+1..+13)
         val toolRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -486,7 +512,7 @@ class FloatingControlOverlay(
         btnToggleMarkers = posBtn
 
         val learnBtn = makeLargeGridButton(
-            textStr = "📸 Học Mẫu +1..+8",
+            textStr = "📸 Học Mẫu +1..+13",
             bgHex = "#B08800",
             heightDp = 30,
             textSizeSp = 11f,
@@ -503,7 +529,7 @@ class FloatingControlOverlay(
         toolRow.addView(learnBtn)
         cfgBox.addView(toolRow)
 
-        // Dải nút chọn cấp thẻ (+1 .. +8)
+        // Dải nút chọn cấp thẻ (+1 .. +13)
         val scrollPicker = HorizontalScrollView(context).apply {
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
@@ -511,7 +537,7 @@ class FloatingControlOverlay(
         val pickerLinear = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        for (lvl in 1..8) {
+        for (lvl in 1..13) {
             val lvlBtn = Button(context).apply {
                 text = "+$lvl"
                 textSize = 13.5f

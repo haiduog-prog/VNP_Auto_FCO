@@ -152,10 +152,41 @@ flowchart TD
 
 ---
 
-## 6. Tổng Kết Quy Tắc Kiểm Thử Trên Thiết Bị Thực (Live Device Verification)
+## 6. Bài Học Về Nâng Cấp Thẻ Cấp Cao (>= +8) & Cơ Chế Bảo Vệ Cấp Độ Bằng BP (BP Level Protection)
+
+### 6.1. Đặc thù đập thẻ cấp cao (lên tới +13) & Nguyên tắc an toàn bảo vệ BP
+* **Bối cảnh**: Trong FC Online Mobile, từ cấp thẻ +8 trở lên, tính năng "Bảo vệ cấp độ nâng cấp bằng BP" được kích hoạt để tránh rủi ro vỡ thẻ/tụt cấp nặng khi đập xịt.
+* **Quy chuẩn triển khai**:
+  - Mở rộng dải cấp độ mục tiêu `targetLevel` và nhận diện OCR / học mẫu số lên tới **+13**.
+  - **Phát hiện trạng thái khiên xanh**: Quét vùng hiển thị `x in [0.40, 0.95]`, `y in [0.505, 0.540]` để tìm dải màu xanh lá đặc trưng (`r < 70, g > 160, b in 35..165`). Nếu đã có khiên xanh `Bảo vệ cấp độ nâng cấp BP (100%)` thì không cần thao tác lại.
+  - **Quy trình kích hoạt bảo vệ tự động**:
+    1. Chạm nút `Bảo vệ cấp độ nâng` tại `PointF(0.274f * w, 0.824f * h)`.
+    2. Chạm mũi tên phải ► tại `PointF(0.914f * w, 0.778f * h)` để đẩy tỷ lệ bảo vệ lên mức tối đa 100%.
+    3. Tích chọn ô `Duy trì giá trị tỷ lệ bảo vệ bằng BP` tại `PointF(0.926f * w, 0.820f * h)` để giữ thiết lập cho các lần đập tiếp theo.
+    4. Bấm nút màu xanh `Áp dụng` tại `PointF(0.500f * w, 0.965f * h)`.
+  - **Nguyên tắc an toàn tối thượng (Fail-Safe Rule)**: Đối với thẻ $\ge +8$, trước khi bấm Nâng cấp, nếu kiểm tra khiên bảo vệ BP chưa kích hoạt hoặc không thể bật (ví dụ tài khoản không đủ BP), bot **bắt buộc phải DỪNG NGAY LẬP TỨC** và cảnh báo người dùng. Tuyệt đối không bấm đập liều khi chưa có khiên bảo vệ.
+
+### 6.2. Chính sách chọn phôi linh hoạt cho thẻ cấp cao (Flexible Fodder Selection)
+* **Vấn đề**: Ở các thẻ cấp thấp (+1..+5), bot thường yêu cầu phôi phải là thẻ +1 (viền xám). Tuy nhiên với thẻ cấp cao (+8..+13), người dùng sử dụng phôi OVR rất lớn (115, 116...), các thẻ này thường có cấp thẻ +2, +3 hoặc thẻ mùa sự kiện đặc biệt (không phải +1 viền xám).
+* **Bài học**:
+  - Gỡ bỏ điều kiện lọc cứng `isRowBadgeLevel1Grey` trong kho phôi. Cho phép chọn mọi loại thẻ phôi bất kể cấp độ thẻ (+1 đến +5 hay $\ge +6$) miễn là: thẻ chưa khóa, nằm trong mức trần OVR cho phép, và giá $\le$ trần BP.
+  - Kiểm tra thanh vạch tỉ lệ: Ngay khi nạp phôi mà thanh đạt Full 5 vạch xanh lá (`isUpgradeGaugeFullGreen`), dừng chọn thêm phôi và chuyển sang bước nâng cấp ngay.
+
+### 6.3. Xử lý thông báo thay đổi giá & Bảo toàn cấp thẻ khi thất bại
+* **Popup Thông báo BP (`UpgradeScreen.BP_NOTICE`)**:
+  - Khi nâng cấp thành công với thẻ có giá trị cao, game hiển thị popup: *"Giá của cầu thủ đã thay đổi do nâng cấp thành công. Vui lòng kiểm tra lại số BP tiêu hao cần thiết để Bảo vệ nâng cấp bằng BP."*
+  - Bổ sung nhận diện màn hình `BP_NOTICE` và tự động chạm nút `Xác nhận` tại `PointF(0.500f * w, 0.662f * h)` để trở về màn hình chính.
+* **Bảo toàn cấp thẻ khi đập xịt (Failure Recovery with BP Protection)**:
+  - Khi nâng cấp thất bại dưới sự bảo vệ của BP 100%: Cấp thẻ không bị tụt (ví dụ thẻ +11 giữ nguyên +11), game tự động hoàn tất và trở về màn hình `MAIN`.
+  - Bot cập nhật thông báo bảo toàn cấp thẻ: *"🛡️ Thẻ đã được bảo vệ bởi BP (vẫn giữ cấp +N). Tiếp tục nâng lại..."* và lập tức tiếp tục chu trình nạp phôi để đập lại mà không bị gián đoạn.
+
+---
+
+## 7. Tổng Kết Quy Tắc Kiểm Thử Trên Thiết Bị Thực (Live Device Verification)
 
 Mọi thay đổi liên quan đến luồng điều khiển, OCR hoặc tọa độ giao diện phải tuân thủ quy trình kiểm thử 4 bước:
 1. **Unit Test**: Kiểm tra toàn bộ các chuỗi OCR text thô (raw text samples) bằng JUnit test (`UpgradeScreenTest`).
 2. **Compile & Deploy**: Build APK debug và nạp qua `adb install -r`.
 3. **Live Logcat Streaming**: Theo dõi trực tiếp qua logcat các tag `FCO_STATUS`, `FCO_BUY`, `FCO_OCR`, `FCO_SCREEN`.
 4. **Screencap Validation**: Chụp màn hình (`screencap -p`) tại các điểm nút (chọn phôi, popup mua, xác minh trước khi đập) để đảm bảo không có hiện tượng click lệch hoặc nhận diện sai.
+

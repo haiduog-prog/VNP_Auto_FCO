@@ -24,6 +24,7 @@ class UpgradeScreenTest {
         assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("SỐ LƯỢNG LỚN Tổng số tiền chiêu mộ 26.22M Đã chiêu mộ thành công tổng cộng 5 cầu thủ. Xác nhận"))
         assertEquals(UpgradeScreen.BUY_RESULT, UpgradeScreen.fromText("Đã chiêu mộ thành công tổng cộng 5 cầu thủ. Xác nhận"))
         assertEquals(UpgradeScreen.UPGRADE_CONFIRM, UpgradeScreen.fromText("Xác nhận nâng cấp Cấp thẻ OVR Tăng tỉ lệ nâng cấp"))
+        assertEquals(UpgradeScreen.BP_NOTICE, UpgradeScreen.fromText("Thông báo Giá của cầu thủ đã thay đổi do nâng cấp thành công. Vui lòng kiểm tra lại số BP tiêu hao cần thiết để Bảo vệ nâng cấp bằng BP. Xác nhận"))
     }
     @Test fun unsupportedScreensStayUnknown() {
         assertEquals(UpgradeScreen.UNKNOWN, UpgradeScreen.fromText("Mất kết nối máy chủ Xác nhận"))

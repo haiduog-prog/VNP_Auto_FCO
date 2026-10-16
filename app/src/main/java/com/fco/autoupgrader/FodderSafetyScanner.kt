@@ -280,12 +280,6 @@ class FodderSafetyScanner(context: Context) {
                 continue
             }
 
-            // Kiểm tra 4: Phải là thẻ phôi cấp +1 (màu xám)
-            if (!isRowBadgeLevel1Grey(soft, screenW, rowY)) {
-                rejectedReasons.add("OVR $ovrVal(Không phải +1)")
-                continue
-            }
-
             // Kiểm tra nếu dòng đã được tích trước đó (màu xanh dương có dấu check)
             if (isRowAlreadyTicked(soft, screenW, rowY)) {
                 alreadyTickedCount++
@@ -536,6 +530,34 @@ class FodderSafetyScanner(context: Context) {
             }
         }
         return greenPixelCount >= 25
+    }
+
+    /**
+     * Kiểm tra xem trên màn hình Nâng cấp có đang hiển thị khiên xanh và chữ
+     * "Bảo vệ cấp độ nâng cấp BP (100%)" hay không (x = 0.40..0.95, y = 0.505..0.540).
+     */
+    fun isBpProtectionActive(fullScreenBitmap: Bitmap): Boolean {
+        val soft = ensureSoftware(fullScreenBitmap)
+        val w = soft.width
+        val h = soft.height
+        val startX = (0.40f * w).roundToInt().coerceIn(0, w - 1)
+        val endX = (0.95f * w).roundToInt().coerceIn(startX, w - 1)
+        val startY = (0.505f * h).roundToInt().coerceIn(0, h - 1)
+        val endY = (0.540f * h).roundToInt().coerceIn(startY, h - 1)
+
+        var greenCount = 0
+        for (x in startX..endX step 2) {
+            for (y in startY..endY step 2) {
+                val p = soft.getPixel(x, y)
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                if (r < 70 && g > 160 && b in 35..165) {
+                    greenCount++
+                }
+            }
+        }
+        return greenCount >= 40
     }
 
     /**

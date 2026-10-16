@@ -16,8 +16,13 @@ class UpgradeConfig(private val context: Context) {
     private val templateDir = File(context.filesDir, "card_templates").apply { mkdirs() }
 
     var targetLevel: Int
-        get() = prefs.getInt("target_level", 5).coerceIn(2, 10)
-        set(value) = prefs.edit().putInt("target_level", value.coerceIn(2, 10)).apply()
+        get() = prefs.getInt("target_level", 5).coerceIn(2, 13)
+        set(value) = prefs.edit().putInt("target_level", value.coerceIn(2, 13)).apply()
+
+    // Bật bảo vệ cấp độ nâng bằng BP khi thẻ đang đập >= +8 (Mặc định: true)
+    var enableBpProtectionForHighLevel: Boolean
+        get() = prefs.getBoolean("enable_bp_protection_high_level", true)
+        set(value) = prefs.edit().putBoolean("enable_bp_protection_high_level", value).apply()
 
     var fodderCountPerUpgrade: Int
         get() = prefs.getInt("fodder_count", 5).coerceIn(1, 5)
