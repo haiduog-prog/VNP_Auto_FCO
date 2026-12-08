@@ -220,6 +220,10 @@ class UpgradeConfig(private val context: Context) {
         get() = prefs.getString("telegram_chat_id", BuildConfig.DEFAULT_TELEGRAM_CHAT_ID)?.trim().orEmpty()
         set(value) = prefs.edit().putString("telegram_chat_id", value.trim()).apply()
 
+    var telegramThreadId: String
+        get() = prefs.getString("telegram_thread_id", BuildConfig.DEFAULT_TELEGRAM_THREAD_ID)?.trim().orEmpty()
+        set(value) = prefs.edit().putString("telegram_thread_id", value.trim()).apply()
+
     fun isTelegramReady(): Boolean {
         return telegramEnabled && telegramBotToken.isNotBlank() && telegramChatId.isNotBlank()
     }

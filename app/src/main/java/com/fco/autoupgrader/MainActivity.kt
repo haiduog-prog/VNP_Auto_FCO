@@ -387,9 +387,24 @@ class MainActivity : AppCompatActivity() {
         )
         telegramCard.addView(etChatId)
 
+        val tvThreadIdLabel = TextView(this).apply {
+            text = "Topic / Thread ID (tuỳ chọn, cho nhóm có Topic):"
+            textSize = 13f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            setPadding(0, 14, 0, 6)
+        }
+        telegramCard.addView(tvThreadIdLabel)
+
+        val etThreadId = makeStyledInput(
+            hintText = "Để trống nếu chat cá nhân / nhóm thường (VD: 42)",
+            initialText = config.telegramThreadId
+        )
+        telegramCard.addView(etThreadId)
+
         val tvTelegramStatus = TextView(this).apply {
+            val topicSuffix = if (config.telegramThreadId.isNotEmpty()) " (Topic: ${config.telegramThreadId})" else ""
             text = if (config.isTelegramReady()) {
-                "✅ Đã cấu hình sẵn sàng gửi về Chat ID: ${config.telegramChatId}"
+                "✅ Đã cấu hình sẵn sàng gửi về Chat ID: ${config.telegramChatId}$topicSuffix"
             } else {
                 "Mẹo: Dán Bot Token, mở Telegram nhắn /start cho bot rồi bấm \"Tự lấy Chat ID\"."
             }
@@ -439,6 +454,8 @@ class MainActivity : AppCompatActivity() {
                     if (info != null) {
                         etChatId.setText(info.chatId)
                         config.telegramChatId = info.chatId
+                        etThreadId.setText(info.threadId)
+                        config.telegramThreadId = info.threadId
                         config.telegramEnabled = true
                         cbTelegram.isChecked = true
                         tvTelegramStatus.text = "✅ $msg"
@@ -471,8 +488,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val token = etBotToken.text.toString().trim()
                 val chatId = etChatId.text.toString().trim()
+                val threadId = etThreadId.text.toString().trim()
                 config.telegramBotToken = token
                 config.telegramChatId = chatId
+                config.telegramThreadId = threadId
                 if (token.isNotEmpty() && chatId.isNotEmpty()) {
                     config.telegramEnabled = true
                     cbTelegram.isChecked = true
@@ -484,7 +503,7 @@ class MainActivity : AppCompatActivity() {
                     val testText = "✅ Kết nối FCO Auto Đập Thẻ thành công!\n" +
                         "Bot sẽ tự động báo về đây mỗi khi nâng cấp thẻ thành công.\n" +
                         "🕒 ${TelegramNotifier.formatCurrentTime()}"
-                    val res = TelegramNotifier.sendMessage(token, chatId, testText)
+                    val res = TelegramNotifier.sendMessage(token, chatId, testText, threadId)
                     isEnabled = true
                     if (res.success) {
                         tvTelegramStatus.text = "✅ ${res.message}"

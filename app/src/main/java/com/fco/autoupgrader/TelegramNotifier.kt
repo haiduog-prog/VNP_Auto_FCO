@@ -19,7 +19,8 @@ data class TelegramResult(
 
 data class TelegramChatInfo(
     val chatId: String,
-    val displayName: String
+    val displayName: String,
+    val threadId: String = ""
 )
 
 object TelegramNotifier {
@@ -138,28 +139,46 @@ object TelegramNotifier {
         return sb.toString()
     }
 
-    internal fun buildSendMessagePayload(chatId: String, text: String): String {
-        return """{"chat_id":"${escapeJson(chatId.trim())}","text":"${escapeJson(text)}"}"""
+    internal fun buildSendMessagePayload(
+        chatId: String,
+        text: String,
+        threadId: String = ""
+    ): String {
+        val parsedThreadId = threadId.trim().toLongOrNull()
+        val threadField = if (parsedThreadId != null) ""","message_thread_id":$parsedThreadId""" else ""
+        return """{"chat_id":"${escapeJson(chatId.trim())}"$threadField,"text":"${escapeJson(text)}"}"""
     }
 
     internal fun parseLatestChatFromUpdatesJson(json: String): TelegramChatInfo? {
         val chatBlockRegex = Regex(""""chat"\s*:\s*\{([^{}]*)\}""")
-        val matches = chatBlockRegex.findAll(json).toList()
-        if (matches.isEmpty()) return null
-
         val idRegex = Regex(""""id"\s*:\s*(-?\d+)""")
         val usernameRegex = Regex(""""username"\s*:\s*"([^"]+)"""")
         val titleRegex = Regex(""""title"\s*:\s*"([^"]+)"""")
         val firstNameRegex = Regex(""""first_name"\s*:\s*"([^"]+)"""")
+        val threadIdRegex = Regex(""""message_thread_id"\s*:\s*(\d+)""")
 
-        for (match in matches.asReversed()) {
-            val body = match.groupValues[1]
+        // Cắt JSON thành từng update (từ "update_id" này tới "update_id" kế tiếp) để chat id và
+        // topic id luôn lấy từ CÙNG một update, không lẫn topic của update trước.
+        val updateStarts = Regex(""""update_id"\s*:""").findAll(json).map { it.range.first }.toList()
+        val segments = if (updateStarts.isEmpty()) {
+            listOf(json)
+        } else {
+            updateStarts.mapIndexed { i, start ->
+                json.substring(start, updateStarts.getOrNull(i + 1) ?: json.length)
+            }
+        }
+
+        for (segment in segments.asReversed()) {
+            // Block "chat" ĐẦU TIÊN của update là chat của chính tin nhắn; các block sau có thể là
+            // chat nguồn của tin forward ("forward_origin"/"sender_chat") nên không dùng.
+            val body = chatBlockRegex.find(segment)?.groupValues?.get(1) ?: continue
             val chatId = idRegex.find(body)?.groupValues?.get(1) ?: continue
             val username = usernameRegex.find(body)?.groupValues?.get(1)?.let { "@$it" }
             val title = titleRegex.find(body)?.groupValues?.get(1)
             val firstName = firstNameRegex.find(body)?.groupValues?.get(1)
             val displayName = title ?: username ?: firstName ?: chatId
-            return TelegramChatInfo(chatId = chatId, displayName = displayName)
+            val threadId = threadIdRegex.find(segment)?.groupValues?.get(1).orEmpty()
+            return TelegramChatInfo(chatId = chatId, displayName = displayName, threadId = threadId)
         }
         return null
     }
@@ -169,14 +188,23 @@ object TelegramNotifier {
         return regex.find(body)?.groupValues?.get(1)
     }
 
-    suspend fun sendMessage(botToken: String, chatId: String, text: String): TelegramResult {
+    suspend fun sendMessage(
+        botToken: String,
+        chatId: String,
+        text: String,
+        threadId: String = ""
+    ): TelegramResult {
         val token = botToken.trim()
         val targetChatId = chatId.trim()
+        val targetThreadId = threadId.trim()
         if (token.isEmpty()) {
             return TelegramResult(false, "Chưa nhập Bot Token.")
         }
         if (targetChatId.isEmpty()) {
             return TelegramResult(false, "Chưa nhập Chat ID.")
+        }
+        if (targetThreadId.isNotEmpty() && targetThreadId.toLongOrNull() == null) {
+            return TelegramResult(false, "Topic / Thread ID phải là số nguyên (hoặc để trống).")
         }
 
         return withContext(Dispatchers.IO) {
@@ -191,7 +219,7 @@ object TelegramNotifier {
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 }
 
-                val payload = buildSendMessagePayload(targetChatId, text)
+                val payload = buildSendMessagePayload(targetChatId, text, targetThreadId)
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                     writer.write(payload)
                     writer.flush()
@@ -250,7 +278,8 @@ object TelegramNotifier {
                 if (info == null) {
                     null to "Chưa thấy tin nhắn nào tới bot. Hãy mở Telegram, nhắn /start cho bot rồi bấm lại!"
                 } else {
-                    info to "Đã lấy Chat ID: ${info.chatId} (${info.displayName})"
+                    val topicSuffix = if (info.threadId.isNotEmpty()) ", Topic: ${info.threadId}" else ""
+                    info to "Đã lấy Chat ID: ${info.chatId}$topicSuffix (${info.displayName})"
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "fetchLatestChatId exception", e)

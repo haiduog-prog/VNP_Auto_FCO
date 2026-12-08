@@ -22,6 +22,9 @@ val defaultTelegramBotToken = escapeBuildConfigString(
 val defaultTelegramChatId = escapeBuildConfigString(
     localProps.getProperty("telegram.chat.id", "").trim()
 )
+val defaultTelegramThreadId = escapeBuildConfigString(
+    localProps.getProperty("telegram.thread.id", "").trim()
+)
 
 android {
     namespace = "com.fco.autoupgrader"
@@ -38,6 +41,7 @@ android {
         // Bản release để trống, tránh lộ token khi chia sẻ APK; người dùng nhập token trong app.
         buildConfigField("String", "DEFAULT_TELEGRAM_BOT_TOKEN", "\"\"")
         buildConfigField("String", "DEFAULT_TELEGRAM_CHAT_ID", "\"\"")
+        buildConfigField("String", "DEFAULT_TELEGRAM_THREAD_ID", "\"\"")
     }
 
     buildFeatures {
@@ -48,6 +52,7 @@ android {
         debug {
             buildConfigField("String", "DEFAULT_TELEGRAM_BOT_TOKEN", "\"$defaultTelegramBotToken\"")
             buildConfigField("String", "DEFAULT_TELEGRAM_CHAT_ID", "\"$defaultTelegramChatId\"")
+            buildConfigField("String", "DEFAULT_TELEGRAM_THREAD_ID", "\"$defaultTelegramThreadId\"")
         }
         release {
             isMinifyEnabled = false

@@ -2445,6 +2445,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         if (!config.isTelegramReady()) return
         val token = config.telegramBotToken
         val chatId = config.telegramChatId
+        val threadId = config.telegramThreadId
         val targetLevel = config.targetLevel
         val message = TelegramNotifier.formatUpgradeSuccessMessage(
             fromLevel = fromLevel,
@@ -2456,7 +2457,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             costReport = costReport
         )
         serviceScope.launch(Dispatchers.IO) {
-            val result = TelegramNotifier.sendMessage(token, chatId, message)
+            val result = TelegramNotifier.sendMessage(token, chatId, message, threadId)
             if (!result.success) {
                 android.util.Log.w("FCO_TELEGRAM", "Không gửi được báo Telegram: ${result.message}")
             }
@@ -2474,6 +2475,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
         val token = config.telegramBotToken
         val chatId = config.telegramChatId
+        val threadId = config.telegramThreadId
         val targetLevel = config.targetLevel
         val message = TelegramNotifier.formatFailureCostReportMessage(
             currentLevel = currentLevel,
@@ -2483,7 +2485,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         )
         android.util.Log.i("FCO_TELEGRAM", "Đang gửi báo cáo chi phí ${costReport.periodFailures} lần thất bại về Telegram...")
         serviceScope.launch(Dispatchers.IO) {
-            val result = TelegramNotifier.sendMessage(token, chatId, message)
+            val result = TelegramNotifier.sendMessage(token, chatId, message, threadId)
             if (result.success) {
                 android.util.Log.i("FCO_TELEGRAM", "Đã gửi báo cáo chi phí thất bại Telegram thành công!")
             } else {
