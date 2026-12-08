@@ -68,6 +68,29 @@ class FloatingControlOverlay(
     private var isCollapsed = false
     private var isHiddenByUser = false
 
+    private var rootParams: WindowManager.LayoutParams? = null
+
+    /** Rộng popup theo màn hình HIỆN TẠI (70%, tối đa 380dp) để không tràn khi game xoay ngang/dọc. */
+    private fun computePanelWidth(): Int {
+        val (screenW, _) = getScreenSize()
+        return (screenW * 0.70f).roundToInt().coerceAtMost(dp(380)).coerceAtLeast(dp(220))
+    }
+
+    /** Gọi khi màn hình xoay: tính lại rộng/vị trí để popup luôn nằm trọn trong màn hình. */
+    fun onScreenChanged() {
+        val root = floatingRoot ?: return
+        val params = rootParams ?: return
+        val (screenW, screenH) = getScreenSize()
+        if (isCollapsed) {
+            params.x = params.x.coerceIn(0, (screenW - params.width).coerceAtLeast(0))
+        } else {
+            params.width = computePanelWidth()
+            params.x = ((screenW - params.width) / 2).coerceAtLeast(0)
+        }
+        params.y = params.y.coerceIn(0, (screenH - dp(80)).coerceAtLeast(0))
+        runCatching { windowManager.updateViewLayout(root, params) }
+    }
+
     private fun dp(value: Int): Int {
         return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -81,7 +104,7 @@ class FloatingControlOverlay(
         if (floatingRoot != null) return
 
         val (screenW, _) = getScreenSize()
-        val panelWidth = (screenW * 0.70f).roundToInt()
+        val panelWidth = computePanelWidth()
 
         val params = WindowManager.LayoutParams(
             panelWidth,
@@ -94,6 +117,7 @@ class FloatingControlOverlay(
             x = ((screenW - panelWidth) / 2).coerceAtLeast(0)
             y = dp(24)
         }
+        rootParams = params
 
         val rootWrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -162,7 +186,7 @@ class FloatingControlOverlay(
                 setColor(Color.parseColor("#30363D"))
             }
             setOnClickListener {
-                setPanelCollapsed(true, params, rootWrapper, panelWidth)
+                setPanelCollapsed(true, params, rootWrapper, computePanelWidth())
             }
         }
 
@@ -206,7 +230,7 @@ class FloatingControlOverlay(
             bubble,
             params,
             rootWrapper,
-            onTap = { setPanelCollapsed(false, params, rootWrapper, panelWidth) }
+            onTap = { setPanelCollapsed(false, params, rootWrapper, computePanelWidth()) }
         )
         bubble.setOnLongClickListener {
             listener.onUserRequestHideOverlay()
@@ -506,7 +530,7 @@ class FloatingControlOverlay(
         btnAutoBuy = autoBuyBtn
 
         val testBuyNowBtn = makeLargeGridButton(
-            textStr = "⚡ MUA BÙ PHÔI THIẾU",
+            textStr = "⚡ MUA BÙ PHÔI",
             bgHex = "#D29922",
             heightDp = 33,
             textSizeSp = 11.5f,

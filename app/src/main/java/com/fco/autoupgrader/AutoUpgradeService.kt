@@ -132,6 +132,12 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Game xoay ngang/dọc: tính lại rộng + vị trí popup nổi để không tràn khỏi màn hình.
+        if (::controlOverlay.isInitialized) controlOverlay.onScreenChanged()
+    }
+
     override fun onInterrupt() {
         stopAutoUpgrade("Đã tạm dừng dịch vụ")
     }
