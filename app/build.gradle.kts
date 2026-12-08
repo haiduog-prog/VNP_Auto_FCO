@@ -1,7 +1,27 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun escapeBuildConfigString(value: String): String {
+    return value.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+val defaultTelegramBotToken = escapeBuildConfigString(
+    localProps.getProperty("telegram.bot.token", "").trim()
+)
+val defaultTelegramChatId = escapeBuildConfigString(
+    localProps.getProperty("telegram.chat.id", "").trim()
+)
 
 android {
     namespace = "com.fco.autoupgrader"
@@ -14,9 +34,21 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Token Telegram trong local.properties chỉ được nhúng vào bản debug (dùng trên máy mình).
+        // Bản release để trống, tránh lộ token khi chia sẻ APK; người dùng nhập token trong app.
+        buildConfigField("String", "DEFAULT_TELEGRAM_BOT_TOKEN", "\"\"")
+        buildConfigField("String", "DEFAULT_TELEGRAM_CHAT_ID", "\"\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "DEFAULT_TELEGRAM_BOT_TOKEN", "\"$defaultTelegramBotToken\"")
+            buildConfigField("String", "DEFAULT_TELEGRAM_CHAT_ID", "\"$defaultTelegramChatId\"")
+        }
         release {
             isMinifyEnabled = false
         }

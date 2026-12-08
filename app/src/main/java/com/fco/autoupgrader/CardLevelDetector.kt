@@ -11,7 +11,9 @@ import android.graphics.Typeface
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -28,81 +30,86 @@ class CardLevelDetector(private val config: UpgradeConfig) {
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
-    suspend fun detectCardLevel(fullScreenBitmap: Bitmap, roiRect: Rect): DetectionResult {
-        val softBitmap = ensureSoftwareBitmap(fullScreenBitmap)
-        val safeRect = Rect(
-            roiRect.left.coerceIn(0, softBitmap.width - 1),
-            roiRect.top.coerceIn(0, softBitmap.height - 1),
-            roiRect.right.coerceIn(1, softBitmap.width),
-            roiRect.bottom.coerceIn(1, softBitmap.height)
-        )
-        if (safeRect.width() < 8 || safeRect.height() < 8) {
-            return DetectionResult(null, 0f, "ROI quá nhỏ", null)
-        }
+    fun close() {
+        runCatching { recognizer.close() }
+    }
 
-        val roiBitmap = Bitmap.createBitmap(
-            softBitmap,
-            safeRect.left,
-            safeRect.top,
-            safeRect.width(),
-            safeRect.height()
-        )
-
-        val tierRange = detectBadgeTierRange(roiBitmap)
-        // Nếu huy hiệu màu Xám Đậm đặc trưng của +1 thì chắc chắn là +1
-        if (tierRange == 1..1) {
-            return DetectionResult(
-                level = 1,
-                confidence = 0.98f,
-                method = "Màu huy hiệu (+1)",
-                croppedBitmap = roiBitmap
+    suspend fun detectCardLevel(fullScreenBitmap: Bitmap, roiRect: Rect): DetectionResult =
+        withContext(Dispatchers.Default) {
+            val softBitmap = ensureSoftwareBitmap(fullScreenBitmap)
+            val safeRect = Rect(
+                roiRect.left.coerceIn(0, softBitmap.width - 1),
+                roiRect.top.coerceIn(0, softBitmap.height - 1),
+                roiRect.right.coerceIn(1, softBitmap.width),
+                roiRect.bottom.coerceIn(1, softBitmap.height)
             )
-        }
-
-        // 1. Ưu tiên 1: So khớp ảnh mẫu phần chữ số bên trong (Inner-Digit ZNCC), chỉ xét các mẫu cùng bậc màu huy hiệu
-        val savedLevels = config.getSavedTemplateLevels().filter { isTierCompatible(it, tierRange) }
-        if (savedLevels.isNotEmpty()) {
-            var bestLevel: Int? = null
-            var bestScore = -1f
-            for (lvl in savedLevels) {
-                val tpl = config.loadTemplateBitmap(lvl) ?: continue
-                val score = computeTemplateSimilarity(roiBitmap, tpl)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestLevel = lvl
-                }
+            if (safeRect.width() < 8 || safeRect.height() < 8) {
+                return@withContext DetectionResult(null, 0f, "ROI quá nhỏ", null)
             }
-            if (bestLevel != null && bestScore >= 0.85f) {
-                return DetectionResult(
-                    level = bestLevel,
-                    confidence = bestScore.coerceIn(0f, 1f),
-                    method = "Mẫu ảnh (${(bestScore * 100).roundToInt()}%)",
+
+            val roiBitmap = Bitmap.createBitmap(
+                softBitmap,
+                safeRect.left,
+                safeRect.top,
+                safeRect.width(),
+                safeRect.height()
+            )
+
+            val tierRange = detectBadgeTierRange(roiBitmap)
+            // Nếu huy hiệu màu Xám Đậm đặc trưng của +1 thì chắc chắn là +1
+            if (tierRange == 1..1) {
+                return@withContext DetectionResult(
+                    level = 1,
+                    confidence = 0.98f,
+                    method = "Màu huy hiệu (+1)",
                     croppedBitmap = roiBitmap
                 )
             }
-        }
 
-        // 2. Ưu tiên 2: Nhận diện chữ số tự động bằng Google ML Kit OCR (nhị phân hóa nền trắng chữ đen)
-        val ocrLevel = recognizeLevelWithOcr(roiBitmap, tierRange)
-        if (ocrLevel != null && isTierCompatible(ocrLevel, tierRange)) {
-            return DetectionResult(
-                level = ocrLevel,
-                confidence = 0.94f,
-                method = "OCR Tự động",
+            // 1. Ưu tiên 1: So khớp ảnh mẫu phần chữ số bên trong (Inner-Digit ZNCC), chỉ xét các mẫu cùng bậc màu huy hiệu
+            val savedLevels = config.getSavedTemplateLevels().filter { isTierCompatible(it, tierRange) }
+            if (savedLevels.isNotEmpty()) {
+                var bestLevel: Int? = null
+                var bestScore = -1f
+                for (lvl in savedLevels) {
+                    val tpl = config.loadTemplateBitmap(lvl) ?: continue
+                    val score = computeTemplateSimilarity(roiBitmap, tpl)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestLevel = lvl
+                    }
+                }
+                if (bestLevel != null && bestScore >= 0.85f) {
+                    return@withContext DetectionResult(
+                        level = bestLevel,
+                        confidence = bestScore.coerceIn(0f, 1f),
+                        method = "Mẫu ảnh (${(bestScore * 100).roundToInt()}%)",
+                        croppedBitmap = roiBitmap
+                    )
+                }
+            }
+
+            // 2. Ưu tiên 2: Nhận diện chữ số tự động bằng Google ML Kit OCR (nhị phân hóa nền trắng chữ đen)
+            val ocrLevel = recognizeLevelWithOcr(roiBitmap, tierRange)
+            if (ocrLevel != null && isTierCompatible(ocrLevel, tierRange)) {
+                return@withContext DetectionResult(
+                    level = ocrLevel,
+                    confidence = 0.94f,
+                    method = "OCR Tự động",
+                    croppedBitmap = roiBitmap
+                )
+            }
+
+            // 3. Nếu huy hiệu đã sang bậc Bạc (+5..+7), Vàng (+8..+10) hoặc Kim Cương (+11..+13) mà chưa có mẫu riêng và OCR bị nhiễu
+            // Không được tự đoán cấp để đảm bảo an toàn tuyệt đối.
+
+            DetectionResult(
+                level = null,
+                confidence = 0f,
+                method = "Chưa rõ (Bấm 📸 Học mẫu)",
                 croppedBitmap = roiBitmap
             )
         }
-
-        // 3. Nếu huy hiệu đã sang bậc Bạc (+5..+7), Vàng (+8..+10) hoặc Kim Cương (+11..+13) mà chưa có mẫu riêng và OCR bị nhiễu
-        // Không được tự đoán cấp để đảm bảo an toàn tuyệt đối.
-
-        return DetectionResult(
-            level = null,
-            confidence = 0f,
-            method = "Chưa rõ (Bấm 📸 Học mẫu)",
-            croppedBitmap = roiBitmap
-        )
-    }
 
     private fun findBadgeBounds(soft: Bitmap): Rect {
         val w = soft.width
@@ -169,6 +176,7 @@ class CardLevelDetector(private val config: UpgradeConfig) {
         var gSum = 0L
         var bSum = 0L
         var count = 0
+        val samples = ArrayList<Int>((xEnd - xStart + 1) * (yEnd - yStart + 1))
 
         for (y in yStart..yEnd) {
             for (x in xStart..xEnd) {
@@ -177,12 +185,27 @@ class CardLevelDetector(private val config: UpgradeConfig) {
                 gSum += Color.green(c)
                 bSum += Color.blue(c)
                 count++
+                samples.add(c)
             }
         }
         if (count == 0) return null
         val r = (rSum / count).toInt()
         val g = (gSum / count).toInt()
         val b = (bSum / count).toInt()
+
+        // Trên máy nhỏ hơn (vd Pixel 1080x2410) vùng lấy mẫu dính nét mực tối của chữ số trên huy hiệu Vàng,
+        // kéo màu trung bình xuống thành (170,145,62) và bị nhầm với Đồng (+2..+4). Xét riêng nửa sáng hơn
+        // (bỏ nét mực): Vàng ≈ (242,204,54), còn Đồng ≈ (216,142,103) nên tách rất rõ.
+        if (samples.size >= 8) {
+            val brighter = samples.sortedBy { 0.299f * Color.red(it) + 0.587f * Color.green(it) + 0.114f * Color.blue(it) }
+                .drop(samples.size / 2)
+            val br = brighter.sumOf { Color.red(it) } / brighter.size
+            val bg = brighter.sumOf { Color.green(it) } / brighter.size
+            val bb = brighter.sumOf { Color.blue(it) } / brighter.size
+            if (br >= 215 && bg >= 180 && bb <= 110 && (bg - bb) >= 80) {
+                return 8..10
+            }
+        }
 
         // +1: Xám đậm RGB ~(77, 80, 86)
         if (r in 50..115 && g in 50..115 && b in 55..125 && abs(r - b) <= 22 && abs(r - g) <= 18) {
@@ -403,30 +426,37 @@ class CardLevelDetector(private val config: UpgradeConfig) {
     private fun parseLevelFromText(text: String): Int? {
         if (text.isBlank()) return null
         android.util.Log.d("FCO_OCR", "Raw OCR text: '$text'")
-        // 1. Tiền tố LV hoặc +: ví dụ "LV 6", "LV6", "+6", "+ 6"
-        val prefixMatch = Regex("""(?i)(?:LV|\+)\s*(\d{1,2})""").find(text)
-        if (prefixMatch != null) {
-            val num = prefixMatch.groupValues[1].toIntOrNull()
-            if (num != null && num in 1..13) return num
+        return parseLevelTextPure(text)
+    }
+
+    companion object {
+        internal fun parseLevelTextPure(text: String): Int? {
+            if (text.isBlank()) return null
+            // 1. Tiền tố LV hoặc +: ví dụ "LV 6", "LV6", "+6", "+ 6"
+            val prefixMatch = Regex("""(?i)(?:LV|\+)\s*(\d{1,2})""").find(text)
+            if (prefixMatch != null) {
+                val num = prefixMatch.groupValues[1].toIntOrNull()
+                if (num != null && num in 1..13) return num
+            }
+            // 2. Số độc lập từ 1..13
+            val wordMatch = Regex("""\b(1[0-3]|[1-9])\b""").find(text)
+            if (wordMatch != null) {
+                val num = wordMatch.groupValues[1].toIntOrNull()
+                if (num != null && num in 1..13) return num
+            }
+            // 3. Chuẩn hóa thay thế các ký tự hay bị nhận nhầm
+            val stripped = text.uppercase()
+                .replace(Regex("""(?i)LV[\s.:-]*"""), "")
+                .replace(" ", "")
+                .replace("\n", "")
+                .replace("\r", "")
+                .replace("I", "1")
+                .replace("L", "1")
+                .replace("|", "1")
+                .replace("S", "5")
+                .replace("B", "8")
+            val fallbackMatch = Regex("""(?<!\d)\+?(1[0-3]|[1-9])(?!\d)""").find(stripped)
+            return fallbackMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 13)
         }
-        // 2. Số độc lập từ 1..13
-        val wordMatch = Regex("""\b(1[0-3]|[1-9])\b""").find(text)
-        if (wordMatch != null) {
-            val num = wordMatch.groupValues[1].toIntOrNull()
-            if (num != null && num in 1..13) return num
-        }
-        // 3. Chuẩn hóa thay thế các ký tự hay bị nhận nhầm
-        val stripped = text.uppercase()
-            .replace(Regex("""(?i)LV[\s.:-]*"""), "")
-            .replace(" ", "")
-            .replace("\n", "")
-            .replace("\r", "")
-            .replace("I", "1")
-            .replace("L", "1")
-            .replace("|", "1")
-            .replace("S", "5")
-            .replace("B", "8")
-        val fallbackMatch = Regex("""(?<!\d)\+?(1[0-3]|[1-9])(?!\d)""").find(stripped)
-        return fallbackMatch?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 13)
     }
 }

@@ -8,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.Rect
@@ -28,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -45,7 +45,14 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     private var manualJob: Job? = null
     private var isRunning = false
     private var lastDetectedCardOvr: Int = 0
+    private var sessionMaxFodderOvr: Int = 0
+    private var sessionEffectiveMaxBp: Long = 0L
+    private val sessionLastMatchedBpByOvr = mutableMapOf<Int, Long>()
+    private val sessionKnownEmptyInventoryOvrs = mutableSetOf<Int>()
     private var lastBuyFailure: String? = null
+    private lateinit var costTracker: UpgradeCostTracker
+    private var cachedBpProtectionCostBp: Long? = null
+    private var cachedBpProtectionLevel: Int? = null
 
     private lateinit var windowManager: WindowManager
     private lateinit var config: UpgradeConfig
@@ -62,6 +69,18 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 "test_read" -> testSingleDetection()
                 "test_buy" -> testSingleAutoBuy()
                 "test_fill" -> testFillFodder()
+                "test_bulk_filter" -> serviceScope.launch {
+                    val shot = takeScreenBitmapSafely()
+                    if (shot == null) { android.util.Log.w("FCO_BUY", "test_bulk_filter: không chụp được màn hình"); return@launch }
+                    val lvl = config.maxFodderCardLevel
+                    val raw = fodderScanner.readBulkBuyMaxLevelRaw(shot)
+                    val ok = fodderScanner.isBulkBuyLevelRange(shot, lvl)
+                    android.util.Log.i("FCO_BUY", "test_bulk_filter: maxCfg=$lvl rawMax='${raw.trim()}' ok=$ok")
+                }
+                "set_fodder_level" -> {
+                    config.maxFodderCardLevel = (intent.getStringExtra("val") ?: "").toIntOrNull()?.coerceIn(1, 13) ?: config.maxFodderCardLevel
+                    refreshUiFromConfig()
+                }
                 "test_bp" -> serviceScope.launch {
                     val (w, h) = getScreenSize()
                     ensureBpProtectionEnabled(w, h)
@@ -70,9 +89,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 "show" -> showOverlay()
                 "set_ceiling" -> {
                     val input = intent.getStringExtra("val") ?: ""
+                    sessionMaxFodderOvr = 0
                     config.setCeilingFromInput(input, lastDetectedCardOvr)
                     refreshUiFromConfig()
                 }
+                "reset_stats" -> resetCostTracker()
             }
         }
     }
@@ -83,7 +104,8 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         instance = this
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         config = UpgradeConfig(this)
-        seedDefaultTemplatesIfNeeded()
+        config.seedDefaultTemplatesIfMissing()
+        costTracker = UpgradeCostTracker(store = SharedPrefsCostTrackerStore(this))
         detector = CardLevelDetector(config)
         fodderScanner = FodderSafetyScanner(this)
         calibrationOverlay = TargetCalibrationOverlay(this, windowManager, config)
@@ -93,6 +115,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             config = config,
             getScreenSize = ::getScreenSize,
             getLastDetectedOvr = { lastDetectedCardOvr },
+            getSessionMaxOvr = { sessionMaxFodderOvr },
             listener = this
         )
         controlOverlay.createIfNeeded()
@@ -107,21 +130,6 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
     }
 
-    private fun seedDefaultTemplatesIfNeeded() {
-        for (lvl in 1..13) {
-            if (config.loadTemplateBitmap(lvl) == null) {
-                runCatching {
-                    assets.open("default_level_$lvl.png").use { stream ->
-                        val bmp = BitmapFactory.decodeStream(stream)
-                        if (bmp != null) {
-                            config.saveTemplateBitmap(lvl, bmp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
     override fun onInterrupt() {
@@ -131,6 +139,8 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     override fun onDestroy() {
         runCatching { unregisterReceiver(cmdReceiver) }
         stopAutoUpgrade("Dịch vụ đóng")
+        if (::detector.isInitialized) detector.close()
+        if (::fodderScanner.isInitialized) fodderScanner.close()
         if (::calibrationOverlay.isInitialized) calibrationOverlay.hide()
         if (::controlOverlay.isInitialized) controlOverlay.destroy()
         instance = null
@@ -157,6 +167,10 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     override fun onCaptureTemplate(level: Int) = captureAndSaveTemplateForLevel(level)
 
     override fun onUserRequestHideOverlay() = hideOverlay()
+
+    override fun onUserUpdatedCeiling() {
+        sessionMaxFodderOvr = 0
+    }
 
     // --- Nhận diện màn hình & cấp thẻ ---
 
@@ -242,15 +256,19 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         val rootPkg = rootInActiveWindow?.packageName?.toString()
         if (rootPkg == GAME_PACKAGE) return true
         windows.any { it.root?.packageName?.toString() == GAME_PACKAGE }
-    }.getOrDefault(true)
+    }.getOrDefault(false) // Không kiểm tra được thì coi như không ở game: không bấm mù vào app khác.
 
     private suspend fun requireScreen(expected: UpgradeScreen): Bitmap? {
         if (!isGameForeground()) {
             android.util.Log.i("FCO_BUY", "Không ở game khi chờ $expected")
             return null
         }
+        val (w, h) = getScreenSize()
         repeat(3) {
-            val shot = takeScreenBitmapSafely() ?: return null
+            var shot = takeScreenBitmapSafely() ?: return null
+            if (checkAndUnlockGameBoosterIfNeeded(w, h, shot)) {
+                shot = takeScreenBitmapSafely() ?: return null
+            }
             val actual = fodderScanner.detectScreen(shot)
             if (actual == expected) return shot
             android.util.Log.i("FCO_BUY", "Màn hình $actual, cần $expected")
@@ -305,12 +323,12 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             if (res.level != null) {
                 val (minO, maxO) = config.getMinMaxOvrForTarget(lastDetectedCardOvr)
                 val bpLim = FodderSafetyScanner.formatBpShort(config.maxFodderBp)
-                val bp100Str = if (res.level >= 8) {
+                val bp100Str = if (config.isBpProtectionRequiredFor(res.level)) {
                     if (fodderScanner.isBpProtection100PercentActive(shot)) " | 🛡️ BP 100%" else " | ⚠️ BP chưa 100%"
                 } else ""
                 updateStatus(
                     "✅ Thẻ +${res.level} | OVR ${detectedOvr ?: "chưa rõ"}$bp100Str | $gaugeStr\n" +
-                            "🛡️ Phôi [+1] OVR $minO..$maxO & Giá <= $bpLim"
+                            "🛡️ Phôi OVR $minO..$maxO${if (config.isFodderLevelLimited()) " & Thẻ <= +${config.maxFodderCardLevel}" else ""} & Giá <= $bpLim"
                 )
             } else {
                 val (minO, maxO) = config.getMinMaxOvrForTarget(lastDetectedCardOvr)
@@ -318,7 +336,8 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     fullScreenBitmap = shot,
                     minAllowedOvr = minO,
                     maxAllowedOvr = maxO,
-                    maxBpAllowed = config.maxFodderBp
+                    maxBpAllowed = config.maxFodderBp,
+                    maxCardLevel = config.maxFodderCardLevel
                 )
                 if (report.safeRows.isNotEmpty() || report.rejectedSummary.startsWith("Đã né")) {
                     val foundStr = report.safeRows.joinToString(", ") { "${it.ovr}(${it.priceText})" }
@@ -376,15 +395,15 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     return@launch
                 }
                 if (screen == UpgradeScreen.OWNED_FODDER) {
-                    if (!performHumanTap(PointF(0.934f * w, 0.364f * h))) return@launch
+                    if (!performHumanTap(config.getCloseSheetPoint(w, h))) return@launch
                     delay(1100L)
                 }
                 val shot = requireScreen(UpgradeScreen.MAIN) ?: run {
                     updateStatus("Không mua: Cần ở màn nâng cấp chính.")
                     return@launch
                 }
-                if (fodderScanner.isUpgradeGaugeFullGreen(shot) || fodderScanner.countEmptyFodderSlots(shot) == 0) {
-                    updateStatus("Không mua thêm: Thanh đã đầy hoặc hết slot.")
+                if (fodderReady(shot) || fodderScanner.countEmptyFodderSlots(shot) == 0) {
+                    updateStatus("Không mua thêm: Thanh đã đạt 5 vạch hoặc hết slot.")
                     return@launch
                 }
                 val level = detectCurrentCardLevelSmart(shot, w, h, config.getRoiPixelRect(w, h))
@@ -456,7 +475,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
      * 6. Chạm nút "Áp dụng" tại (0.500, 0.974).
      * 7. Chờ popup đóng và xác minh lại trên màn hình chính: Bắt buộc phải đạt "(100%)".
      */
-    private suspend fun ensureBpProtectionEnabled(w: Int, h: Int): Boolean {
+    private suspend fun ensureBpProtectionEnabled(w: Int, h: Int, cardLevel: Int? = null): Boolean {
         val shot = takeScreenBitmapSafely() ?: return false
         if (fodderScanner.isBpProtection100PercentActive(shot)) {
             android.util.Log.i("FCO_BP", "Bảo vệ BP đã được kích hoạt sẵn ở mức 100%.")
@@ -469,12 +488,14 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         var currentShot = shot
         if (!fodderScanner.isBpPopupOpen(currentShot)) {
             val openBtn = PointF(0.274f * w, 0.824f * h)
+            android.util.Log.i("FCO_BP", "Thử mở popup BP bằng nút dưới trái (${openBtn.x.roundToInt()}, ${openBtn.y.roundToInt()})...")
             performHumanTap(openBtn)
             delay(700L)
             currentShot = takeScreenBitmapSafely() ?: return false
             if (!fodderScanner.isBpPopupOpen(currentShot)) {
                 // Fallback: chạm vào dòng text bảo vệ BP ở giữa (0.650, 0.522)
                 val rowBtn = PointF(0.650f * w, 0.522f * h)
+                android.util.Log.i("FCO_BP", "Popup chưa mở -> thử fallback dòng text (${rowBtn.x.roundToInt()}, ${rowBtn.y.roundToInt()})...")
                 performHumanTap(rowBtn)
                 delay(700L)
                 currentShot = takeScreenBitmapSafely() ?: return false
@@ -482,7 +503,8 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
 
         if (!fodderScanner.isBpPopupOpen(currentShot)) {
-            android.util.Log.w("FCO_BP", "Không thể mở popup cài đặt bảo vệ BP!")
+            val screenDump = fodderScanner.readScreenText(currentShot).replace("\n", " | ")
+            android.util.Log.w("FCO_BP", "Không thể mở popup cài đặt bảo vệ BP! Text màn hình hiện tại: $screenDump")
             return false
         }
 
@@ -522,6 +544,15 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             return false
         }
 
+        if (popupShot != null) {
+            val detectedBpCost = fodderScanner.scanBpProtectionPopupCost(popupShot)
+            if (detectedBpCost != null && detectedBpCost > 0L) {
+                cachedBpProtectionCostBp = detectedBpCost
+                cachedBpProtectionLevel = cardLevel
+                android.util.Log.i("FCO_COST", "Lưu chi phí bảo vệ BP cho cấp +$cardLevel: $detectedBpCost BP")
+            }
+        }
+
         // 5. Chạm nút "Áp dụng" màu xanh lá (y=0.974)
         val applyBtn = PointF(0.500f * w, 0.974f * h)
         if (!performHumanTap(applyBtn)) return false
@@ -554,6 +585,43 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
     }
 
+    /**
+     * Đọc nhanh chi phí BP bảo vệ cho cấp thẻ hiện tại nếu chưa có trong cache
+     * (chỉ mở popup 1 lần duy nhất cho mỗi cấp thẻ rồi đóng ra ngoài, không làm thay đổi cài đặt).
+     */
+    private suspend fun peekBpProtectionCostIfNeeded(w: Int, h: Int, cardLevel: Int): Long {
+        val cached = cachedBpProtectionCostBp
+        if (cached != null && cachedBpProtectionLevel == cardLevel) {
+            return cached
+        }
+
+        val openBtn = PointF(0.274f * w, 0.824f * h)
+        if (!performHumanTap(openBtn)) return 0L
+        delay(650L)
+        var popupShot = takeScreenBitmapSafely()
+        if (popupShot == null || !fodderScanner.isBpPopupOpen(popupShot)) {
+            val rowBtn = PointF(0.650f * w, 0.522f * h)
+            performHumanTap(rowBtn)
+            delay(650L)
+            popupShot = takeScreenBitmapSafely()
+        }
+
+        var cost = 0L
+        if (popupShot != null && fodderScanner.isBpPopupOpen(popupShot)) {
+            val scanned = fodderScanner.scanBpProtectionPopupCost(popupShot)
+            if (scanned != null && scanned > 0L) {
+                cost = scanned
+                cachedBpProtectionCostBp = scanned
+                cachedBpProtectionLevel = cardLevel
+                android.util.Log.i("FCO_COST", "Đọc nhanh chi phí bảo vệ BP cấp +$cardLevel: $scanned BP")
+            }
+            // Đóng popup an toàn bằng cách chạm ra ngoài, không bấm Áp dụng
+            performHumanTap(PointF(0.500f * w, 0.300f * h))
+            delay(500L)
+        }
+        return cost
+    }
+
     // --- Luồng Auto Nâng Cấp Chính ---
 
     private fun startAutoUpgrade() {
@@ -561,12 +629,23 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         calibrationOverlay.hide()
         isRunning = true
         lastDetectedCardOvr = 0
+        sessionMaxFodderOvr = 0
+        sessionEffectiveMaxBp = 0L
+        sessionLastMatchedBpByOvr.clear()
+        sessionKnownEmptyInventoryOvrs.clear()
+        cachedBpProtectionCostBp = null
+        cachedBpProtectionLevel = null
+        android.util.Log.i("FCO_COST", "Bắt đầu/tiếp tục phiên auto | ${costTracker.getStatusLog()}")
         controlOverlay.setRunningState(true)
 
         autoJob = serviceScope.launch {
             try {
                 var unknownStreak = 0
                 var attempts = 0
+                var lastNotifiedSuccessAttempt = -1
+                var lastRecordedOutcomeAttempt = -1
+                var lastAttemptBpProtectionCost = 0L
+                var lastAttemptCardLevel: Int? = null
                 while (isActive && isRunning) {
                     if (!isGameForeground()) {
                         stopAutoUpgrade("Dừng: FC Online Mobile không ở phía trước.")
@@ -579,10 +658,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         continue
                     }
                     val (w, h) = getScreenSize()
+                    if (checkAndUnlockGameBoosterIfNeeded(w, h, shot)) {
+                        unknownStreak = 0
+                        continue
+                    }
                     val screen = fodderScanner.detectScreen(shot)
                     when (screen) {
                         UpgradeScreen.FAILURE -> {
                             unknownStreak = 0
+                            if (attempts > 0 && lastRecordedOutcomeAttempt != attempts) {
+                                lastRecordedOutcomeAttempt = attempts
+                                val failureReport = costTracker.recordUpgradeFailure(lastAttemptBpProtectionCost)
+                                if (failureReport != null) {
+                                    notifyTelegramFailureCostReport(
+                                        currentLevel = lastAttemptCardLevel,
+                                        ovr = lastDetectedCardOvr.takeIf { it >= 50 },
+                                        costReport = failureReport
+                                    )
+                                }
+                            }
                             updateStatus("💥 Nâng cấp thất bại! Đang chạm để tiếp tục nâng lại...")
                             if (!performHumanTap(PointF(w * 0.50f, h * 0.90f))) {
                                 stopAutoUpgrade("Dừng: Không đóng được kết quả.")
@@ -594,7 +688,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         UpgradeScreen.SUCCESS -> {
                             unknownStreak = 0
                             val result = detectResultLevel(shot)
-                            if (result.level != null && result.level >= config.targetLevel) {
+                            val reachedTarget = result.level != null && result.level >= config.targetLevel
+                            val costReport = if (attempts > 0 && lastRecordedOutcomeAttempt != attempts) {
+                                lastRecordedOutcomeAttempt = attempts
+                                cachedBpProtectionCostBp = null
+                                cachedBpProtectionLevel = null
+                                costTracker.recordUpgradeSuccess(lastAttemptBpProtectionCost)
+                            } else null
+                            if (lastNotifiedSuccessAttempt != attempts) {
+                                lastNotifiedSuccessAttempt = attempts
+                                notifyTelegramUpgradeSuccess(
+                                    fromLevel = result.level?.let { (it - 1).coerceAtLeast(1) },
+                                    toLevel = result.level,
+                                    ovr = lastDetectedCardOvr.takeIf { it >= 50 },
+                                    attempts = attempts,
+                                    reachedTarget = reachedTarget,
+                                    costReport = costReport
+                                )
+                            }
+                            if (reachedTarget) {
                                 notifyGoalOrAlert(true)
                                 stopAutoUpgrade("🎉 Đã đạt +${result.level}. Giữ nguyên màn kết quả.")
                                 break
@@ -608,24 +720,29 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             continue
                         }
                         UpgradeScreen.BUY_RESULT -> {
+                            unknownStreak = 0
                             updateStatus("Đóng thông báo chiêu mộ thành công...")
                             performHumanTap(PointF(w * 0.500f, h * 0.886f))
                             delay(1200L)
                             continue
                         }
                         UpgradeScreen.BUY_CONFIRM -> {
+                            unknownStreak = 0
                             updateStatus("Xác nhận mua số lượng lớn...")
                             performHumanTap(PointF(w * 0.736f, h * 0.726f))
                             delay(1000L)
                             continue
                         }
                         UpgradeScreen.BUY_UNAVAILABLE -> {
+                            unknownStreak = 0
                             performHumanTap(PointF(w * 0.500f, h * 0.625f))
                             delay(800L)
                             continue
                         }
                         UpgradeScreen.BP_NOTICE -> {
                             unknownStreak = 0
+                            cachedBpProtectionCostBp = null
+                            cachedBpProtectionLevel = null
                             updateStatus("Đóng thông báo thay đổi giá/bảo vệ BP...")
                             performHumanTap(PointF(w * 0.500f, h * 0.662f))
                             delay(1000L)
@@ -636,12 +753,15 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                                 stopAutoUpgrade("Dừng: Không trở lại được màn nâng cấp.")
                                 break
                             }
-                            performHumanTap(PointF(w * 0.915f, h * 0.350f))
+                            performHumanTap(config.getCloseSheetPoint(w, h))
                             delay(1000L)
                             continue
                         }
                         UpgradeScreen.MAIN -> Unit
                         else -> {
+                            if (unknownStreak == 0) {
+                                checkAndUnlockGameBoosterIfNeeded(w, h)
+                            }
                             updateStatus("Đợi màn nâng cấp/kết quả ($screen, ${++unknownStreak}/3)...")
                             if (unknownStreak >= 3) stopAutoUpgrade("Dừng: Màn hình chưa nhận diện được. Không bấm đoán.")
                             delay(1500L)
@@ -658,6 +778,10 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         continue
                     }
                     unknownStreak = 0
+                    if (lastDetectedCardOvr != ovr) {
+                        sessionMaxFodderOvr = 0
+                        sessionEffectiveMaxBp = 0L
+                    }
                     lastDetectedCardOvr = ovr
                     if (level.level >= config.targetLevel) {
                         notifyGoalOrAlert(true)
@@ -671,10 +795,20 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         stopAutoUpgrade(lastBuyFailure ?: "Dừng: Thiếu phôi hợp lệ hoặc chưa đủ thanh/số phôi. Không nâng cấp.")
                         break
                     }
-                    val prepared = takeScreenBitmapSafely()
-                    if (prepared != null && fodderScanner.detectScreen(prepared) == UpgradeScreen.OWNED_FODDER) {
-                        if (!performHumanTap(config.getBottomActionButtonPoint(w, h))) break
-                        delay(1100L)
+                    repeat(3) {
+                        val prepared = takeScreenBitmapSafely() ?: return@repeat
+                        when (fodderScanner.detectScreen(prepared)) {
+                            UpgradeScreen.OWNED_FODDER -> {
+                                if (!performHumanTap(config.getBottomActionButtonPoint(w, h))) return@repeat
+                                delay(1100L)
+                            }
+                            UpgradeScreen.BULK_BUY -> {
+                                if (!performHumanTap(config.getCloseSheetPoint(w, h))) return@repeat
+                                delay(1000L)
+                            }
+                            UpgradeScreen.MAIN -> return@repeat
+                            else -> delay(500L)
+                        }
                     }
                     val finalShot = requireScreen(UpgradeScreen.MAIN)
                     if (finalShot == null) {
@@ -684,8 +818,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     val finalLevel = detectCurrentCardLevelSmart(finalShot, w, h, roi)
                     val finalOvr = fodderScanner.detectCurrentCardOvr(finalShot)
                     android.util.Log.i("FCO_STATUS", "Xác minh trước nâng: finalLevel=${finalLevel.level}(conf=${finalLevel.confidence}, m=${finalLevel.method}), finalOvr=$finalOvr (gốc: lvl=${level.level}, ovr=$ovr)")
-                    val gaugeOk = if (config.requireFullGauge) fodderScanner.isUpgradeGaugeFullGreen(finalShot)
-                                  else fodderScanner.countSlottedFodders(finalShot) >= config.fodderCountPerUpgrade
+                    val gaugeOk = fodderReady(finalShot)
                     if (finalLevel.level != level.level || finalLevel.confidence < 0.90f || finalOvr != ovr ||
                         finalLevel.level >= config.targetLevel || !gaugeOk
                     ) {
@@ -701,17 +834,30 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         break
                     }
 
-                    // Kiểm tra an toàn bảo vệ cấp độ bằng BP cho thẻ >= +8
+                    // Kiểm tra an toàn bảo vệ cấp độ bằng BP cho thẻ >= mốc bảo vệ đã chọn (mặc định +5)
                     val currentCardLevel = finalLevel.level
-                    if (config.enableBpProtectionForHighLevel && currentCardLevel >= 8) {
-                        val isProtected = fodderScanner.isBpProtection100PercentActive(finalShot) || ensureBpProtectionEnabled(w, h)
+                    val bpProtectionRequired = config.isBpProtectionRequiredFor(currentCardLevel)
+                    if (bpProtectionRequired) {
+                        val isProtected = fodderScanner.isBpProtection100PercentActive(finalShot) ||
+                            ensureBpProtectionEnabled(w, h, currentCardLevel)
                         if (!isProtected) {
                             stopAutoUpgrade("Dừng: Bảo vệ BP chưa đạt 100% cho thẻ +$currentCardLevel. Dừng lại để bảo vệ thẻ an toàn!")
                             break
                         }
                     }
 
-                    updateStatus("🔨 Nâng cấp lần ${++attempts}: thẻ +${level.level}, OVR $ovr")
+                    val bpProtectionActiveForAttempt = bpProtectionRequired ||
+                        fodderScanner.isBpProtectionShieldVisible(finalShot)
+                    lastAttemptBpProtectionCost = if (bpProtectionActiveForAttempt) {
+                        peekBpProtectionCostIfNeeded(w, h, currentCardLevel)
+                    } else {
+                        0L
+                    }
+                    lastAttemptCardLevel = currentCardLevel
+
+                    val attemptDisplayNum = costTracker.nextAttemptNumber()
+                    ++attempts
+                    updateStatus("🔨 Nâng cấp lần $attemptDisplayNum: thẻ +${level.level}, OVR $ovr")
                     if (!performHumanTap(config.getBottomActionButtonPoint(w, h))) {
                         stopAutoUpgrade("Dừng: Chạm nâng cấp thất bại.")
                         break
@@ -730,6 +876,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
                     // Chờ hiệu ứng đập thẻ hoàn tất và hiện màn hình kết quả (SUCCESS hoặc FAILURE)
                     var outcomeScreen = UpgradeScreen.UNKNOWN
+                    var hitBpNotice = false
                     for (poll in 1..15) {
                         if (!isGameForeground() || !isRunning) break
                         val next = takeScreenBitmapSafely()
@@ -738,7 +885,16 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             outcomeScreen = sc
                             break
                         }
+                        if (sc == UpgradeScreen.UPGRADE_CONFIRM) {
+                            android.util.Log.i("FCO_STATUS", "Thấy popup UPGRADE_CONFIRM trong lúc chờ kết quả -> bấm xác nhận...")
+                            performHumanTap(config.getPopupConfirmPoint(w, h))
+                            delay(1000L)
+                            continue
+                        }
                         if (sc == UpgradeScreen.BP_NOTICE) {
+                            hitBpNotice = true
+                            cachedBpProtectionCostBp = null
+                            cachedBpProtectionLevel = null
                             updateStatus("Đóng thông báo thay đổi giá/bảo vệ BP...")
                             performHumanTap(PointF(w * 0.500f, h * 0.662f))
                             delay(1000L)
@@ -749,8 +905,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             outcomeScreen = UpgradeScreen.MAIN
                             break
                         }
-                        // Sau 2-3s nếu vẫn trong hiệu ứng, chạm nhẹ giữa màn hình để skip animation
-                        if (poll in 3..6 && sc == UpgradeScreen.UNKNOWN) {
+                        // Sau 2-3s nếu vẫn trong hiệu ứng, chạm nhẹ giữa màn hình để skip animation.
+                        // Chỉ chạm khi màn hình không có nút/hộp thoại nào (UNKNOWN còn gồm popup lạ có "Xác nhận").
+                        if (poll in 3..6 && sc == UpgradeScreen.UNKNOWN && next != null &&
+                            !fodderScanner.isInteractiveScreen(next)
+                        ) {
                             performHumanTap(PointF(w * 0.50f, h * 0.50f))
                         }
                         updateStatus("⏳ Chờ kết quả nâng cấp (${poll}s)...")
@@ -759,6 +918,18 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
                     when (outcomeScreen) {
                         UpgradeScreen.FAILURE -> {
+                            if (lastRecordedOutcomeAttempt != attempts) {
+                                lastRecordedOutcomeAttempt = attempts
+                                val failureReport = costTracker.recordUpgradeFailure(lastAttemptBpProtectionCost)
+                                android.util.Log.i("FCO_COST", "Ghi nhận thất bại (+${level.level}) | ${costTracker.getStatusLog()}")
+                                if (failureReport != null) {
+                                    notifyTelegramFailureCostReport(
+                                        currentLevel = level.level,
+                                        ovr = ovr,
+                                        costReport = failureReport
+                                    )
+                                }
+                            }
                             updateStatus("💥 Nâng cấp thất bại! Đang chạm để tiếp tục...")
                             performHumanTap(PointF(w * 0.50f, h * 0.90f))
                             delay(1200L)
@@ -766,7 +937,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         UpgradeScreen.SUCCESS -> {
                             val nextShot = takeScreenBitmapSafely()
                             val resLvl = nextShot?.let { detectResultLevel(it).level } ?: (level.level + 1)
-                            if (resLvl >= config.targetLevel) {
+                            val reachedTarget = resLvl >= config.targetLevel
+                            val costReport = if (lastRecordedOutcomeAttempt != attempts) {
+                                lastRecordedOutcomeAttempt = attempts
+                                cachedBpProtectionCostBp = null
+                                cachedBpProtectionLevel = null
+                                costTracker.recordUpgradeSuccess(lastAttemptBpProtectionCost)
+                            } else null
+                            if (lastNotifiedSuccessAttempt != attempts) {
+                                lastNotifiedSuccessAttempt = attempts
+                                notifyTelegramUpgradeSuccess(
+                                    fromLevel = level.level,
+                                    toLevel = resLvl,
+                                    ovr = ovr,
+                                    attempts = attempts,
+                                    reachedTarget = reachedTarget,
+                                    costReport = costReport
+                                )
+                            }
+                            if (reachedTarget) {
                                 notifyGoalOrAlert(true)
                                 stopAutoUpgrade("🎉 Đã đạt +$resLvl! Giữ nguyên màn kết quả.")
                                 break
@@ -778,8 +967,52 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         UpgradeScreen.MAIN -> {
                             // Đã về lại màn hình chính (kết quả đã đóng, đập xịt giữ cấp bởi khiên BP, hoặc vừa đóng thông báo BP)
                             val currentShot = takeScreenBitmapSafely()
-                            val curLvl = currentShot?.let { detectCurrentCardLevelSmart(it, w, h, roi).level } ?: level.level
-                            if (curLvl >= config.targetLevel) {
+                            val curDetection = currentShot?.let { detectCurrentCardLevelSmart(it, w, h, roi) }
+                            val curLvl = curDetection?.level?.takeIf { curDetection.confidence >= 0.90f }
+                            if (curLvl == null) {
+                                // Không đọc chắc cấp sau khi đập: không đoán thành công/thất bại để khỏi ghi sai
+                                // chi phí và báo Telegram sai. Vòng lặp chính sẽ đọc lại cấp thẻ.
+                                android.util.Log.w("FCO_COST", "Không đọc chắc cấp sau lần nâng $attempts -> bỏ qua ghi nhận kết quả")
+                                if (lastRecordedOutcomeAttempt != attempts) {
+                                    // Vẫn ghi chi phí bảo vệ BP đã trả cho lần đập này (chỉ cộng tổng số lần đập).
+                                    costTracker.recordUnknownOutcome(lastAttemptBpProtectionCost)
+                                }
+                                lastRecordedOutcomeAttempt = attempts
+                                updateStatus("Chưa đọc chắc cấp thẻ sau khi nâng. Đọc lại...")
+                                delay(config.postUpgradeWaitMs)
+                                continue
+                            }
+                            val reachedTarget = curLvl >= config.targetLevel
+                            if (curLvl > level.level) {
+                                val costReport = if (lastRecordedOutcomeAttempt != attempts) {
+                                    lastRecordedOutcomeAttempt = attempts
+                                    cachedBpProtectionCostBp = null
+                                    cachedBpProtectionLevel = null
+                                    costTracker.recordUpgradeSuccess(lastAttemptBpProtectionCost)
+                                } else null
+                                if (lastNotifiedSuccessAttempt != attempts) {
+                                    lastNotifiedSuccessAttempt = attempts
+                                    notifyTelegramUpgradeSuccess(
+                                        fromLevel = level.level,
+                                        toLevel = curLvl,
+                                        ovr = ovr,
+                                        attempts = attempts,
+                                        reachedTarget = reachedTarget,
+                                        costReport = costReport
+                                    )
+                                }
+                            } else if (!hitBpNotice && lastRecordedOutcomeAttempt != attempts) {
+                                lastRecordedOutcomeAttempt = attempts
+                                val failureReport = costTracker.recordUpgradeFailure(lastAttemptBpProtectionCost)
+                                if (failureReport != null) {
+                                    notifyTelegramFailureCostReport(
+                                        currentLevel = curLvl,
+                                        ovr = ovr,
+                                        costReport = failureReport
+                                    )
+                                }
+                            }
+                            if (reachedTarget) {
                                 notifyGoalOrAlert(true)
                                 stopAutoUpgrade("🎉 Đã đạt +$curLvl!")
                                 break
@@ -791,7 +1024,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                             }
                         }
                         else -> {
-                            // Thử chạm thoát xem có đang ở màn kết quả mà OCR bỏ sót không
+                            // Thử chạm thoát xem có đang ở màn kết quả mà OCR bỏ sót không.
+                            // Không chạm nếu đang có hộp thoại/nút lạ trên màn hình.
+                            val unknownShot = takeScreenBitmapSafely()
+                            if (unknownShot == null || fodderScanner.isInteractiveScreen(unknownShot)) {
+                                stopAutoUpgrade("Dừng: Màn hình sau nâng cấp có hộp thoại lạ. Không bấm đoán.")
+                                break
+                            }
                             performHumanTap(PointF(w * 0.50f, h * 0.90f))
                             delay(1000L)
                             val fallbackShot = takeScreenBitmapSafely()
@@ -818,8 +1057,11 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     private fun fodderWorkActive() = isRunning || manualJob?.isActive == true
 
     private fun fodderReady(shot: Bitmap): Boolean =
-        if (config.requireFullGauge) fodderScanner.isUpgradeGaugeFullGreen(shot)
-        else fodderScanner.countSlottedFodders(shot) >= config.fodderCountPerUpgrade
+        if (config.requireFullGauge) {
+            fodderScanner.isUpgradeGaugeFullGreen(shot) || fodderScanner.countFilledGaugeBars(shot) >= 5
+        } else {
+            fodderScanner.countSlottedFodders(shot) >= config.fodderCountPerUpgrade
+        }
 
     private fun neededFodderBatch(shot: Bitmap): Int = FodderBatchPlanner.needed(
         config.requireFullGauge,
@@ -828,6 +1070,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         config.fodderCountPerUpgrade,
         fodderReady(shot)
     )
+
+    private fun effectiveMaxFodderOvr(minOvr: Int, initialMaxOvr: Int): Int {
+        return maxOf(config.getMaxFodderOvr(minOvr), initialMaxOvr, sessionMaxFodderOvr)
+    }
+
+    /** Trần tự mua trên chợ (không dùng cho chọn phôi trong kho): max(2x giá cài đặt, 20M), chặn cứng max(giá cài đặt, 50M). */
+    private fun computeHardMaxBp(desiredBp: Long): Long = UpgradeConfig.computeHardMaxBp(desiredBp)
 
     private suspend fun fillFodderUntilReady(w: Int, h: Int, minOvr: Int, initialMaxOvr: Int): Boolean {
         lastBuyFailure = null
@@ -869,13 +1118,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             val needed = neededFodderBatch(owned)
             if (needed == 0) return false
 
-            val currentMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(initialMaxOvr)
+            val currentMaxOvr = effectiveMaxFodderOvr(minOvr, initialMaxOvr)
             var totalSelected = 0
             if (config.autoBuyMode == UpgradeConfig.AUTO_BUY_ALWAYS) {
                 updateStatus("Mua luôn $needed phôi (OVR $minOvr..$currentMaxOvr, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
                 if (!performBulkBuyFodder(w, h, needed, minOvr, currentMaxOvr)) return false
                 if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
-                val updatedMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
+                val updatedMaxOvr = effectiveMaxFodderOvr(minOvr, currentMaxOvr)
                 totalSelected += selectSafeFodderInOwnedTab(w, h, needed, minOvr, updatedMaxOvr, 8)
             } else {
                 val fromStock = selectSafeFodderInOwnedTab(w, h, needed, minOvr, currentMaxOvr, 8)
@@ -901,26 +1150,39 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
 
                 val stillNeeded = neededFodderBatch(currentOwned)
                 if (stillNeeded > 0 && config.autoBuyMode == UpgradeConfig.AUTO_BUY_WHEN_SHORT) {
-                    val maxBeforeBuy = config.getMaxFodderOvr(minOvr).coerceAtLeast(currentMaxOvr)
+                    val maxBeforeBuy = effectiveMaxFodderOvr(minOvr, currentMaxOvr)
                     updateStatus("Còn thiếu: Tự mua $stillNeeded phôi (OVR $minOvr..$maxBeforeBuy, <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})...")
                     if (!performBulkBuyFodder(w, h, stillNeeded, minOvr, maxBeforeBuy)) return false
                     delay(600L)
                     if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
-                    val maxAfterBuy = config.getMaxFodderOvr(minOvr).coerceAtLeast(maxBeforeBuy)
+                    val maxAfterBuy = effectiveMaxFodderOvr(minOvr, maxBeforeBuy)
                     val fromBuy = selectSafeFodderInOwnedTab(w, h, stillNeeded, minOvr, maxAfterBuy, 8)
                     totalSelected += fromBuy
                 }
             }
 
-            val afterShot = takeScreenBitmapSafely() ?: return false
+            val afterShot = takeScreenBitmapSafely() ?: run {
+                android.util.Log.w("FCO_FODDER", "fillFodderUntilReady dừng: không chụp được afterShot")
+                return false
+            }
             val afterScreen = fodderScanner.detectScreen(afterShot)
-            if (fodderReady(afterShot)) return true
+            val afterReady = fodderReady(afterShot)
+            android.util.Log.i(
+                "FCO_FODDER",
+                "Sau lượt lắp/mua: screen=$afterScreen, ready=$afterReady, totalSelected=$totalSelected, before=$before, slotted=${fodderScanner.countSlottedFodders(afterShot)}, bars=${fodderScanner.countFilledGaugeBars(afterShot)}"
+            )
+            if (afterReady) return true
             val afterOwned = if (afterScreen == UpgradeScreen.OWNED_FODDER) afterShot else requireScreen(UpgradeScreen.OWNED_FODDER)
             if (afterOwned != null) {
                 if (fodderReady(afterOwned)) return true
-                if (totalSelected == 0 || fodderScanner.countSlottedFodders(afterOwned) <= before) return false
+                val afterSlotted = fodderScanner.countSlottedFodders(afterOwned)
+                if (totalSelected == 0 && afterSlotted <= before) {
+                    android.util.Log.w("FCO_FODDER", "fillFodderUntilReady dừng: không thêm được phôi mới (totalSelected=$totalSelected, before=$before, afterSlotted=$afterSlotted)")
+                    return false
+                }
             } else {
                 if (afterScreen == UpgradeScreen.MAIN && fodderReady(afterShot)) return true
+                android.util.Log.w("FCO_FODDER", "fillFodderUntilReady dừng: không về được OWNED_FODDER (afterScreen=$afterScreen)")
                 return false
             }
         }
@@ -945,7 +1207,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         updateStatus("Thanh đã đủ: Không thêm/mua phôi.")
                         return@launch
                     }
-                    if (!performHumanTap(PointF(0.934f * w, 0.364f * h))) return@launch
+                    if (!performHumanTap(config.getCloseSheetPoint(w, h))) return@launch
                     delay(1100L)
                 }
                 val main = requireScreen(UpgradeScreen.MAIN) ?: return@launch
@@ -981,57 +1243,192 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         var selectedCount = 0
         var searchScrollAttempt = 0
         var navScrollAttempt = 0
+        var tapMissCount = 0
+        var sortSwitchAttempts = 0
         val maxNavScrolls = 25
-        var switchedToOvrAsc = false
         var prevMinVis: Int? = null
         var prevMaxVis: Int? = null
         var consecutiveNoChangeCount = 0
+        var usedFastScrollDown = false
+        var verifiedTopBoundary = false
+        var verifiedAscendingSort = false
+        var justFastSkipped = false
+        var prevFastSkipFingerprint: Long? = null
+        var fastSkipNoChangeCount = 0
+        var unstableListRetries = 0
 
         while (fodderWorkActive() && selectedCount < neededFodder && searchScrollAttempt <= maxSearchScrolls && navScrollAttempt <= maxNavScrolls) {
-            val listShot = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
+            // Tối ưu tốc độ: kiểm tra pixel nút xanh "Xác nhận" + bảng kho (< 0.5ms, không chạy OCR header)
+            // Chỉ fallback sang requireScreen(OWNED_FODDER) khi không thấy bảng kho.
+            var listShot = takeScreenBitmapSafely()?.takeIf { fodderScanner.isOwnedFodderSheetFast(it) }
+                ?: (requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount)
             if (fodderReady(listShot) || fodderScanner.countEmptyFodderSlots(listShot) == 0) return selectedCount
 
+            // Tối ưu tốc độ: khi đã xác nhận danh sách đang xếp tăng dần OVR ▲ và toàn trang chỉ toàn vạch xám
+            // (0 vạch xanh lá mini -> 100% thẻ trên trang đều < minAllowedOvr), lướt thẳng xuống KHÔNG cần chạy OCR!
+            if (verifiedAscendingSort && !fodderScanner.hasAnyGreenFodderBarInList(listShot)) {
+                val fp = fodderScanner.computeListStripFingerprint(listShot)
+                if (fp == prevFastSkipFingerprint) {
+                    fastSkipNoChangeCount++
+                } else {
+                    fastSkipNoChangeCount = 0
+                }
+                prevFastSkipFingerprint = fp
+                if (fastSkipNoChangeCount < 2 && navScrollAttempt < maxNavScrolls) {
+                    navScrollAttempt++
+                    usedFastScrollDown = true
+                    justFastSkipped = true
+                    updateStatus("⚡ Lướt nhanh bỏ qua trang OVR thấp ($navScrollAttempt/$maxNavScrolls)...")
+                    performFodderListFastScrollDown(screenW, screenH)
+                    delay(randomJitterDelay(280L))
+                    continue
+                }
+            }
+            prevFastSkipFingerprint = null
+            fastSkipNoChangeCount = 0
+
+            // Nếu vừa dừng lướt nhanh fast-skip (vừa thấy vạch xanh xuất hiện), chờ thêm 260ms rồi chụp lại 1 frame
+            // đứng yên tuyệt đối để tọa độ Y không bị xê dịch 80-90px khi bấm chọn thẻ đầu tiên.
+            if (justFastSkipped) {
+                justFastSkipped = false
+                delay(260L)
+                listShot = takeScreenBitmapSafely()?.takeIf { fodderScanner.isOwnedFodderSheetFast(it) }
+                    ?: (requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount)
+                if (fodderReady(listShot) || fodderScanner.countEmptyFodderSlots(listShot) == 0) return selectedCount
+            }
+
+            // Kho: chỉ dùng giá cài đặt, hoặc mức giá phiên này đã thực sự phải mua trên chợ
+            // (để lắp được phôi vừa mua). Không mở rộng tới trần tự mua.
+            val inventoryMaxBp = maxOf(config.maxFodderBp, sessionEffectiveMaxBp)
             val scanReport = fodderScanner.scanVisibleFodderRows(
                 fullScreenBitmap = listShot,
                 minAllowedOvr = minAllowedOvr,
                 maxAllowedOvr = maxAllowedOvr,
-                maxBpAllowed = config.maxFodderBp
+                maxBpAllowed = inventoryMaxBp,
+                maxCardLevel = config.maxFodderCardLevel
             )
+            if (scanReport.overPriceRejectedCount > 0) {
+                // Chỉ ghi log để chẩn đoán việc mua lại lặp: có phôi trong kho nhưng giá vượt trần nên bị né.
+                android.util.Log.w(
+                    "FCO_FODDER",
+                    "Kho: ${scanReport.overPriceRejectedCount} dòng bị loại vì giá > trần ${FodderSafetyScanner.formatBpShort(inventoryMaxBp)} (${scanReport.rejectedSummary})"
+                )
+            }
+            if (!scanReport.isDescendingOrder) {
+                verifiedAscendingSort = true
+                // Ghi nhớ các OVR cao hơn đã nhìn thấy trọn vẹn trong kho nhưng không có thẻ hợp lệ (vd toàn 0 BP hoặc > trần),
+                // giúp lúc mở rộng OVRMax không tốn 6 giây quay lại Tab 1 quét vô ích.
+                val maxVisSeen = scanReport.maxVisibleOvr
+                if (maxVisSeen != null) {
+                    for (seenOvr in scanReport.seenOvrs) {
+                        if (seenOvr > maxAllowedOvr && seenOvr < maxVisSeen) {
+                            if (seenOvr in scanReport.validHigherOvrsSeen) {
+                                sessionKnownEmptyInventoryOvrs.remove(seenOvr)
+                            } else {
+                                sessionKnownEmptyInventoryOvrs.add(seenOvr)
+                            }
+                        }
+                    }
+                }
+            }
 
-            // 1. Nếu có hàng phôi hợp lệ an toàn trên màn hình -> chọn ngay
+            // 1. Nếu có hàng phôi hợp lệ an toàn trên màn hình -> chọn hàng loạt (batch-select) trong 1 lượt quét
             if (scanReport.safeRows.isNotEmpty()) {
-                val sortedRows = scanReport.safeRows.sortedWith(compareBy({ it.ovr }, { it.priceBp }))
+                // Tránh chạm nhầm hàng bị cắt sát mép trên (y < 0.502*h): cuộn nhẹ lên để căn rõ trước khi bấm
+                val safeInBounds = scanReport.safeRows.filter { it.rowCenterY >= (0.502f * screenH).roundToInt() }
+                if (safeInBounds.isEmpty()) {
+                    updateStatus("🔼 Hàng phôi nằm sát mép trên -> Cuộn nhẹ lên để chọn chính xác...")
+                    performFodderListScrollUp(screenW, screenH)
+                    delay(randomJitterDelay(550L))
+                    continue
+                }
+                val sortedRows = safeInBounds.sortedWith(compareBy({ it.ovr }, { it.priceBp }))
+                val emptySlotsNow = fodderScanner.countEmptyFodderSlots(listShot)
+                val maxBatchSize = minOf(neededFodder - selectedCount, emptySlotsNow).coerceAtLeast(1)
+                val remainingBars = if (config.requireFullGauge) {
+                    (5.0 - fodderScanner.measureFilledGaugeBars(listShot)).coerceAtLeast(0.1)
+                } else {
+                    maxBatchSize.toDouble()
+                }
+
+                // Chọn danh sách tối đa các hàng cần thiết trên màn hình hiện tại mà không lắp dư quá 5 vạch
+                val batchToTap = mutableListOf<SafeFodderRow>()
+                var estAddedBars = 0.0
                 for (row in sortedRows) {
-                    if (!fodderWorkActive() || selectedCount >= neededFodder) break
+                    if (batchToTap.size >= maxBatchSize) break
+                    if (batchToTap.isNotEmpty() && config.requireFullGauge && estAddedBars >= remainingBars - 0.08) break
+                    batchToTap.add(row)
+                    estAddedBars += FodderBatchPlanner.barsPerCardForDelta(row.ovr - minAllowedOvr)
+                }
+
+                if (batchToTap.isNotEmpty()) {
+                    // Chống chạm lệch hàng: danh sách còn trượt theo quán tính sau khi cuộn thì toạ độ vừa quét đã cũ.
+                    // Chụp lại sau khi quét OCR xong; nếu dải danh sách khác lúc quét thì chờ đứng yên rồi quét lại.
+                    delay(randomJitterDelay(140L))
+                    val stableShot = takeScreenBitmapSafely()?.takeIf { fodderScanner.isOwnedFodderSheetFast(it) }
+                    val listIsStatic = stableShot != null &&
+                        fodderScanner.computeListStripFingerprint(stableShot) == fodderScanner.computeListStripFingerprint(listShot)
+                    if (!listIsStatic && unstableListRetries < 5) {
+                        unstableListRetries++
+                        android.util.Log.w("FCO_FODDER", "Danh sách còn trượt trước khi chạm ($unstableListRetries/5) -> chờ đứng yên và quét lại")
+                        delay(randomJitterDelay(380L))
+                        continue
+                    }
+                    unstableListRetries = 0
+                    val beforeCount = fodderScanner.countSlottedFodders(listShot)
+                    val previewSummary = batchToTap.joinToString(", ") { "OVR ${it.ovr} (${it.priceText})" }
                     updateStatus(
-                        "🛡️ Chọn phôi $selectedCount/$neededFodder: OVR ${row.ovr} (${row.priceText})\n" +
+                        "🛡️ Chọn ${batchToTap.size} phôi ($selectedCount/$neededFodder): $previewSummary\n" +
                                 scanReport.rejectedSummary
                     )
-                    val beforeCount = fodderScanner.countSlottedFodders(listShot)
-                    if (!performHumanTap(row.checkboxPoint)) return selectedCount
-                    delay(randomJitterDelay(360L))
+                    for ((idx, row) in batchToTap.withIndex()) {
+                        if (!fodderWorkActive()) return selectedCount
+                        if (!performHumanTap(row.checkboxPoint)) return selectedCount
+                        delay(randomJitterDelay(if (idx < batchToTap.lastIndex) 280L else 420L))
+                    }
                     val after = requireScreen(UpgradeScreen.OWNED_FODDER) ?: return selectedCount
-                    if (!fodderScanner.isRowAlreadyTicked(after, screenW, row.rowCenterY) &&
-                        fodderScanner.countSlottedFodders(after) <= beforeCount
-                    ) return selectedCount
-                    selectedCount++
-                    if (fodderScanner.isUpgradeGaugeFullGreen(after)) return selectedCount
-                    break
+                    val afterCount = fodderScanner.countSlottedFodders(after)
+                    val addedSlots = (afterCount - beforeCount).coerceAtLeast(0)
+                    val anyTicked = batchToTap.any { fodderScanner.isRowAlreadyTicked(after, screenW, it.rowCenterY) }
+                    if (addedSlots == 0 && !anyTicked) {
+                        tapMissCount++
+                        android.util.Log.w(
+                            "FCO_FODDER",
+                            "Chạm batch ${batchToTap.size} phôi không tăng slot (before=$beforeCount, after=$afterCount, miss=$tapMissCount/3) -> đợi danh sách đứng yên và quét lại..."
+                        )
+                        if (tapMissCount >= 3) return selectedCount
+                        delay(600L)
+                        continue
+                    }
+                    if (addedSlots > 0 && !anyTicked) {
+                        // Slot tăng nhưng không có dòng dự định nào được tick => đã chạm nhầm dòng khác (có thể sai cấp/OVR/giá).
+                        val wanted = batchToTap.joinToString(", ") { "OVR ${it.ovr} (${it.priceText})" }
+                        android.util.Log.e("FCO_FODDER", "Chọn lệch hàng: dự định [$wanted] nhưng không dòng nào được tick")
+                        stopAutoUpgrade("Dừng: Chọn lệch hàng phôi (dự định $wanted). Kiểm tra lại phôi đã chọn trước khi chạy tiếp.")
+                        return selectedCount
+                    }
+                    tapMissCount = 0
+                    selectedCount += maxOf(addedSlots, 1)
+                    if (fodderReady(after)) return selectedCount
+                    continue
                 }
             }
 
             if (selectedCount >= neededFodder) break
-            if (scanReport.safeRows.isNotEmpty()) continue
 
-            // 2. Chuyển sang sắp xếp tăng dần OVR ▲ nếu đang là OVR ▼
-            if (scanReport.isDescendingOrder && !switchedToOvrAsc) {
-                switchedToOvrAsc = true
-                updateStatus("🔄 Đang chuyển sắp xếp sang OVR ▲ để hiện phôi...")
+            // 2. Chuyển sang sắp xếp tăng dần OVR ▲ nếu đang là OVR ▼ (cho phép thử lại tới 3 lần nếu miss tap)
+            if (scanReport.isDescendingOrder && sortSwitchAttempts < 3) {
+                sortSwitchAttempts++
+                updateStatus("🔄 Đang chuyển sắp xếp sang OVR ▲ để hiện phôi ($sortSwitchAttempts/3)...")
                 val ovrSortPt = PointF(0.320f * screenW, 0.453f * screenH)
                 performHumanTap(ovrSortPt)
-                delay(480L)
-                performHumanTap(ovrSortPt)
-                delay(850L)
+                delay(520L)
+                if (sortSwitchAttempts == 1) {
+                    performHumanTap(ovrSortPt)
+                    delay(850L)
+                } else {
+                    delay(750L)
+                }
                 continue
             }
 
@@ -1051,15 +1448,26 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             prevMinVis = minVis
             prevMaxVis = maxVis
 
-            // 3. Nếu danh sách đang ở OVR quá cao (> maxAllowedOvr) -> Cuộn lên nhanh
-            if (minVis != null && minVis > maxAllowedOvr) {
+            // 3. Nếu danh sách đang ở OVR quá cao (> maxAllowedOvr) HOẶC mới mở kho mà đầu trang đã > minAllowedOvr
+            // (vd vừa mua thẻ OVR 123/124 nhưng kho đang đứng ở 125..130 -> phải cuộn LÊN tìm từ minAllowedOvr trước!)
+            if (minVis != null && (minVis > maxAllowedOvr || (searchScrollAttempt == 0 && minVis > minAllowedOvr))) {
+                // Nếu đang cuộn xuống tìm kiếm trong vùng hợp lệ mà vừa vượt sang OVR > trần -> đã hết sạch phôi, thoát ngay tránh ping-pong lên-xuống
+                if (searchScrollAttempt > 0) {
+                    updateStatus("📦 Đã vượt qua dải OVR $minAllowedOvr..$maxAllowedOvr (hiện tại $minVis) -> Kho hết phôi.")
+                    break
+                }
                 navScrollAttempt++
                 if (navScrollAttempt <= maxNavScrolls) {
-                    updateStatus("🔼 Danh sách đang ở OVR $minVis > $maxAllowedOvr -> Cuộn lên về OVR nhỏ hơn ($navScrollAttempt/$maxNavScrolls)...")
-                    performFodderListFastScrollUp(screenW, screenH)
-                    delay(randomJitterDelay(700L))
+                    updateStatus("🔼 Danh sách đang ở OVR $minVis (cần từ $minAllowedOvr) -> Cuộn lên tìm phôi ($navScrollAttempt/$maxNavScrolls)...")
+                    if (minVis - minAllowedOvr <= 2) {
+                        performFodderListScrollUp(screenW, screenH)
+                        delay(randomJitterDelay(320L))
+                    } else {
+                        performFodderListFastScrollUp(screenW, screenH)
+                        delay(randomJitterDelay(350L))
+                    }
                 } else {
-                    updateStatus("⚠️ Đã cuộn lên $maxNavScrolls lần mà chưa về OVR <= $maxAllowedOvr.")
+                    updateStatus("⚠️ Đã cuộn lên $maxNavScrolls lần mà chưa về OVR <= $minAllowedOvr.")
                     break
                 }
                 continue
@@ -1069,9 +1477,27 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             if (maxVis != null && maxVis < minAllowedOvr) {
                 navScrollAttempt++
                 if (navScrollAttempt <= maxNavScrolls) {
+                    val gap = minAllowedOvr - maxVis
                     updateStatus("🔽 Đang ở OVR $maxVis (cần $minAllowedOvr..$maxAllowedOvr) -> Lướt nhanh xuống dưới ($navScrollAttempt/$maxNavScrolls)...")
-                    performFodderListFastScrollDown(screenW, screenH)
-                    delay(randomJitterDelay(650L))
+                    when {
+                        gap >= 8 -> {
+                            // Cách xa (vd 72..115 -> 123): lướt 2 nhịp liên tiếp (dừng quán tính ở nhịp cuối)
+                            usedFastScrollDown = true
+                            performFodderListFastScrollDown(screenW, screenH)
+                            delay(120L)
+                            performFodderListFastScrollDown(screenW, screenH)
+                            delay(randomJitterDelay(320L))
+                        }
+                        gap >= 4 -> {
+                            usedFastScrollDown = true
+                            performFodderListFastScrollDown(screenW, screenH)
+                            delay(randomJitterDelay(320L))
+                        }
+                        else -> {
+                            performFodderListScrollDown(screenW, screenH)
+                            delay(randomJitterDelay(320L))
+                        }
+                    }
                 } else {
                     updateStatus("⚠️ Đã lướt qua $maxNavScrolls trang mà chưa tới OVR $minAllowedOvr.")
                     break
@@ -1079,10 +1505,19 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 continue
             }
 
-            // 5. Nếu danh sách đã bao quát qua dải OVR hợp lệ mà không có thẻ nào
+            // 5. Nếu danh sách đã vượt hẳn qua dải OVR hợp lệ (đã thấy thẻ > maxAllowedOvr) mà không có thẻ nào
             if (!scanReport.isDescendingOrder && minVis != null && maxVis != null &&
-                minVis <= minAllowedOvr && maxVis >= maxAllowedOvr && scanReport.safeRows.isEmpty()
+                minVis <= minAllowedOvr && maxVis > maxAllowedOvr && scanReport.safeRows.isEmpty()
             ) {
+                // Nếu vừa lướt nhanh xuống mà thấy ngay minVis == minAllowedOvr (chưa thấy thẻ < minAllowedOvr),
+                // lùi nhẹ lên 1 nhịp để đảm bảo không bỏ sót thẻ minAllowedOvr bị khuất ngay trên mép trên!
+                if (usedFastScrollDown && !verifiedTopBoundary && minVis == minAllowedOvr) {
+                    verifiedTopBoundary = true
+                    updateStatus("🔼 Kiểm tra lại mép trên dải OVR $minAllowedOvr để tránh bỏ sót phôi...")
+                    performFodderListScrollUp(screenW, screenH)
+                    delay(randomJitterDelay(600L))
+                    continue
+                }
                 updateStatus("📦 Kho đã hết phôi trong dải OVR $minAllowedOvr..$maxAllowedOvr.")
                 break
             }
@@ -1125,9 +1560,26 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             }
         }
         val firstShot = initialShot ?: return false
-        var currentMaxOvr = config.getMaxFodderOvr(minOvr).coerceAtLeast(initialMaxOvr)
-        val maxAllowedCeiling = minOf(130, maxOf(currentMaxOvr + 6, minOvr + 10))
-        android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, dải OVR cho phép $minOvr..$currentMaxOvr (trần tối đa: $maxAllowedCeiling), BP $desiredBp")
+        var actualEmptySlots = fodderScanner.countEmptyFodderSlots(firstShot).coerceIn(1, 5)
+        var missingBarsForBuy: Double = if (config.requireFullGauge) {
+            (5.0 - fodderScanner.measureFilledGaugeBars(firstShot)).coerceIn(0.1, 5.0)
+        } else {
+            buyCount.coerceIn(1, actualEmptySlots).toDouble()
+        }
+        // OVR tối đa khi mua (nếu có) là trần cứng cho mọi lần mua, kể cả khi tự nâng trần vì chợ hết hàng.
+        val buyOvrCap = config.maxBuyOvr
+        val uncappedMaxOvr = effectiveMaxFodderOvr(minOvr, initialMaxOvr)
+        var currentMaxOvr = UpgradeConfig.applyBuyOvrCap(uncappedMaxOvr, buyOvrCap)
+        val maxAllowedCeiling = UpgradeConfig.applyBuyOvrCap(
+            minOf(130, maxOf(uncappedMaxOvr + 6, minOvr + 10)), buyOvrCap
+        )
+        if (config.isBuyOvrLimited() && buyOvrCap < minOvr) {
+            val msg = "Không mua: OVR tối đa khi mua ($buyOvrCap) thấp hơn OVR thẻ đang đập ($minOvr)."
+            lastBuyFailure = msg
+            updateStatus(msg)
+            return false
+        }
+        android.util.Log.i("FCO_BUY", "Bắt đầu mua: $initialScreen, dải OVR cho phép $minOvr..$currentMaxOvr (trần tối đa: $maxAllowedCeiling, OVR mua tối đa: ${if (config.isBuyOvrLimited()) buyOvrCap.toString() else "không"}), BP $desiredBp, missingBars=$missingBarsForBuy")
         when (initialScreen) {
             UpgradeScreen.MAIN -> {
                 val emptySlots = fodderScanner.countEmptyFodderSlots(firstShot)
@@ -1153,193 +1605,414 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             UpgradeScreen.BULK_BUY -> Unit
             else -> return false
         }
+        // Cấp thẻ tối đa của phôi: bộ lọc chợ phải là "+1 ~ +N" (N = 13 nghĩa là đến kim cương) để không mua thẻ quá cấp.
+        val buyMaxLevel = config.maxFodderCardLevel.coerceIn(1, UpgradeConfig.NO_FODDER_LEVEL_LIMIT)
+        val levelLabel = if (buyMaxLevel >= UpgradeConfig.NO_FODDER_LEVEL_LIMIT) "kim cương" else "+$buyMaxLevel"
         var tab = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
-        var isOneToDiamond = fodderScanner.isBulkBuyOneToDiamond(tab)
-        if (!isOneToDiamond) {
+        var levelRangeOk = fodderScanner.isBulkBuyLevelRange(tab, buyMaxLevel)
+        if (!levelRangeOk) {
             delay(500L)
             val recheck = takeScreenBitmapSafely()
-            if (recheck != null && fodderScanner.isBulkBuyOneToDiamond(recheck)) {
+            if (recheck != null && fodderScanner.isBulkBuyLevelRange(recheck, buyMaxLevel)) {
                 tab = recheck
-                isOneToDiamond = true
+                levelRangeOk = true
             }
         }
-        if (!isOneToDiamond) {
-            updateStatus("Đặt cấp mua: +1 đến kim cương...")
+        if (!levelRangeOk) {
+            updateStatus("Đặt cấp mua: +1 đến $levelLabel...")
             for (x in floatArrayOf(0.935f, 0.720f)) {
                 if (!performHumanTap(PointF(x * screenW, 0.477f * screenH))) return false
                 delay(650L)
                 val dropdown = takeScreenBitmapSafely() ?: return false
-                val choice = if (x == 0.935f) fodderScanner.findDiamondChoice(dropdown)
+                val choice = if (x == 0.935f) fodderScanner.findMaxLevelChoice(dropdown, buyMaxLevel)
                 else fodderScanner.findLevelOneChoice(dropdown)
                 if (choice == null || !performHumanTap(choice)) return false
                 delay(650L)
                 if (requireScreen(UpgradeScreen.BULK_BUY) == null) return false
             }
             tab = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
-            if (!fodderScanner.isBulkBuyOneToDiamond(tab)) {
-                updateStatus("Không mua: Chưa xác minh được bộ lọc +1 đến kim cương.")
+            if (!fodderScanner.isBulkBuyLevelRange(tab, buyMaxLevel)) {
+                updateStatus("Không mua: Chưa xác minh được bộ lọc +1 đến $levelLabel.")
                 return false
             }
         }
         suspend fun enter(x: Float, y: Float, value: String): Boolean {
-            if (requireScreen(UpgradeScreen.BULK_BUY) == null) return false
-            return inputNumberIntoGameField(PointF(x * screenW, y * screenH), value, screenW, screenH)
+            repeat(2) { tryIdx ->
+                if (requireScreen(UpgradeScreen.BULK_BUY) == null) return false
+                if (inputNumberIntoGameField(PointF(x * screenW, y * screenH), value, screenW, screenH)) {
+                    return true
+                }
+                android.util.Log.w("FCO_BUY", "Nhập giá trị '$value' tại ($x, $y) thất bại lần ${tryIdx + 1}/2")
+                delay(450L)
+            }
+            return false
         }
-        val budget = (desiredBp / 10_000L) * 10_000L
+        val baseBudget = (desiredBp / 10_000L) * 10_000L
+        val hardMaxBp = computeHardMaxBp(desiredBp)
+        fun computeAutoBudgetFromFloor(floorBp: Long?, currentBudget: Long): Long? {
+            if (floorBp == null || floorBp <= currentBudget) return currentBudget
+            if (floorBp > hardMaxBp) return null
+            val boosted = (((floorBp * 1.15).toLong() + 99_999L) / 100_000L) * 100_000L
+            return boosted.coerceIn(currentBudget, hardMaxBp)
+        }
         val decPoint = PointF(0.585f * screenW, 0.759f * screenH)
         val incPoint = PointF(0.913f * screenW, 0.759f * screenH)
+        suspend fun setBulkBuyQuantity(targetQty: Int): Boolean {
+            val qtyShot = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
+            val currentQty = fodderScanner.scanBulkBuyQuantity(qtyShot)
+            if (currentQty == targetQty) return true
+            if (currentQty != null && currentQty in 1..5) {
+                val diff = targetQty - currentQty
+                val pt = if (diff > 0) incPoint else decPoint
+                repeat(kotlin.math.abs(diff)) {
+                    if (!performHumanTap(pt)) return false
+                    delay(240L)
+                }
+            } else {
+                repeat(4) {
+                    if (!performHumanTap(decPoint)) return false
+                    delay(240L)
+                }
+                repeat(targetQty - 1) {
+                    if (!performHumanTap(incPoint)) return false
+                    delay(240L)
+                }
+            }
+            delay(350L)
+            return true
+        }
 
-        var targetOvr = minOvr
-        while (targetOvr <= currentMaxOvr) {
+        // Có đặt "OVR mua tối đa": tìm thẳng dải minOvr..trần (không thử từng mức 99 -> 100 -> ...),
+        // số lượng vẫn tính theo thẻ OVR cao nhất của dải nên không mua dư. Không đặt: đi từ hẹp ra rộng như cũ.
+        var targetMaxOvr = if (config.isBuyOvrLimited()) currentMaxOvr.coerceAtLeast(minOvr) else minOvr
+        var carriedBudget = sessionLastMatchedBpByOvr[minOvr]?.coerceIn(baseBudget, hardMaxBp) ?: baseBudget
+        while (targetMaxOvr <= currentMaxOvr) {
             if (!fodderWorkActive() || !isGameForeground()) return false
 
-            val neededCount = FodderBatchPlanner.calculateNeededCountForOvr(
-                missingBars = buyCount,
-                emptySlots = 5,
-                baseOvr = minOvr,
-                fodderOvr = targetOvr
-            )
-
-            updateStatus("🔍 Tìm mua phôi OVR $targetOvr ($neededCount con, <= ${FodderSafetyScanner.formatBpShort(desiredBp)})...")
-
             var currentTab = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
-            val currentRange = fodderScanner.scanBulkBuyCurrentOvrRange(currentTab)
-            android.util.Log.i("FCO_BUY", "OVR hiện tại trên màn hình: $currentRange, mục tiêu OVR: ($targetOvr, $targetOvr)")
+            if (fodderReady(currentTab) || fodderScanner.countEmptyFodderSlots(currentTab) < 1) {
+                updateStatus("✅ Thanh đã đạt 5 vạch hoặc hết ô trống, không cần mua thêm.")
+                return true
+            }
+            // Đồng bộ lại số ô trống & số vạch thiếu chính xác (thập phân) trực tiếp từ màn hình hiện tại để tránh mua dư
+            actualEmptySlots = fodderScanner.countEmptyFodderSlots(currentTab).coerceIn(1, 5)
+            missingBarsForBuy = if (config.requireFullGauge) {
+                (5.0 - fodderScanner.measureFilledGaugeBars(currentTab)).coerceIn(0.1, 5.0)
+            } else {
+                neededFodderBatch(currentTab).coerceIn(1, actualEmptySlots).toDouble()
+            }
 
-            if (currentRange != (targetOvr to targetOvr)) {
-                val lowerFirst = currentRange != null && targetOvr < currentRange.first
-                val firstOk = if (lowerFirst) enter(0.660f, 0.526f, targetOvr.toString())
-                else enter(0.875f, 0.526f, targetOvr.toString())
-                if (!firstOk) return false
-                val secondOk = if (lowerFirst) enter(0.875f, 0.526f, targetOvr.toString())
-                else enter(0.660f, 0.526f, targetOvr.toString())
-                if (!secondOk) return false
+            // Luôn giữ OVRMin = minOvr, chỉ mở rộng OVRMax (vd 123..123 -> 123..124 -> 123..125)
+            // để game vẫn vợt được thẻ minOvr giá rẻ nếu có hàng, đồng thời tính qty theo targetMaxOvr để tránh mua dư.
+            val ovrRangeLabel = if (minOvr == targetMaxOvr) "$minOvr" else "$minOvr..$targetMaxOvr"
+            val neededCount = FodderBatchPlanner.calculateNeededCountForOvr(
+                missingBars = missingBarsForBuy,
+                emptySlots = actualEmptySlots,
+                baseOvr = minOvr,
+                fodderOvr = targetMaxOvr
+            )
+            var activeQty = neededCount
+
+            val missingLabel = if (missingBarsForBuy % 1.0 == 0.0) "${missingBarsForBuy.toInt()}" else String.format(java.util.Locale.US, "%.1f", missingBarsForBuy)
+            updateStatus("🔍 Tìm mua phôi OVR $ovrRangeLabel ($activeQty con, thiếu $missingLabel vạch, trần an toàn <= ${FodderSafetyScanner.formatBpShort(hardMaxBp)})...")
+
+            val currentRange = fodderScanner.scanBulkBuyCurrentOvrRange(currentTab)
+            android.util.Log.i("FCO_BUY", "OVR hiện tại trên màn hình: $currentRange, mục tiêu OVR: ($minOvr, $targetMaxOvr), missingBars=$missingBarsForBuy, emptySlots=$actualEmptySlots -> qty=$activeQty")
+
+            if (currentRange != (minOvr to targetMaxOvr)) {
+                val needSetMin = currentRange?.first != minOvr
+                val needSetMax = currentRange?.second != targetMaxOvr
+                val lowerFirst = currentRange != null && targetMaxOvr < currentRange.first
+                if (lowerFirst) {
+                    if (needSetMin && !enter(0.660f, 0.526f, minOvr.toString())) return false
+                    if (needSetMax && !enter(0.875f, 0.526f, targetMaxOvr.toString())) return false
+                } else {
+                    if (needSetMax && !enter(0.875f, 0.526f, targetMaxOvr.toString())) return false
+                    if (needSetMin && !enter(0.660f, 0.526f, minOvr.toString())) return false
+                }
+                delay(500L) // Chờ game cập nhật dòng "Giá dự kiến thấp nhất hiện tại" cho dải OVR mới
+            }
+
+            // Đọc giá sàn dự kiến; nếu vừa nháy vượt trần an toàn (vd 6.52M -> 20.3M trong 1 giây),
+            // bấm 'Tìm kiếm lại' kiểm tra tối đa 2 nhịp trước khi dừng hẳn để tránh dừng oan.
+            suspend fun scanFloorWithSpikeRetry(initialShotForFloor: Bitmap): Long? {
+                var floor = fodderScanner.scanBulkBuyLowestMarketPrice(initialShotForFloor)
+                var spikeRetry = 0
+                while (floor != null && floor > hardMaxBp && spikeRetry < 2 && fodderWorkActive() && isGameForeground()) {
+                    spikeRetry++
+                    updateStatus("⏳ Giá sàn OVR $ovrRangeLabel tạm nháy ${FodderSafetyScanner.formatBpShort(floor)} > ${FodderSafetyScanner.formatBpShort(hardMaxBp)} -> Kiểm tra lại ($spikeRetry/2)...")
+                    android.util.Log.i("FCO_BUY", "Giá sàn tạm vượt trần (${FodderSafetyScanner.formatBpShort(floor)} > ${FodderSafetyScanner.formatBpShort(hardMaxBp)}), bấm Tìm kiếm lại ($spikeRetry/2)...")
+                    if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) break
+                    delay(1500L)
+                    val retryShot = requireScreen(UpgradeScreen.BULK_BUY) ?: break
+                    floor = fodderScanner.scanBulkBuyLowestMarketPrice(retryShot)
+                }
+                return floor
             }
 
             val priceShot = requireScreen(UpgradeScreen.BULK_BUY) ?: return false
-            val currentPrice = fodderScanner.scanBulkBuyCurrentPrice(priceShot)
-            if (currentPrice != budget && !enter(0.639f, 0.688f, (budget / 10_000L).toString())) return false
+            val lowestMarketBp = scanFloorWithSpikeRetry(priceShot)
+            val rememberedBudget = maxOf(carriedBudget, sessionLastMatchedBpByOvr[minOvr] ?: baseBudget).coerceIn(baseBudget, hardMaxBp)
+            var activeBudget: Long = computeAutoBudgetFromFloor(lowestMarketBp, rememberedBudget) ?: run {
+                lastBuyFailure = "Dừng: Giá sàn OVR $ovrRangeLabel (${FodderSafetyScanner.formatBpShort(lowestMarketBp!!)}) vượt trần an toàn ${FodderSafetyScanner.formatBpShort(hardMaxBp)}. Hãy nâng mức Giá phôi."
+                updateStatus(lastBuyFailure!!)
+                android.util.Log.w("FCO_BUY", lastBuyFailure!!)
+                return false
+            }
+            carriedBudget = maxOf(carriedBudget, activeBudget)
+            if (activeBudget > baseBudget) {
+                sessionEffectiveMaxBp = maxOf(sessionEffectiveMaxBp, activeBudget)
+                val reasonTag = if (lowestMarketBp != null && lowestMarketBp > baseBudget) {
+                    "Giá sàn OVR $ovrRangeLabel là ${FodderSafetyScanner.formatBpShort(lowestMarketBp)}"
+                } else {
+                    "Nhớ giá khớp phiên trước OVR $ovrRangeLabel"
+                }
+                val msg = "💡 $reasonTag -> Đặt giá mua ${FodderSafetyScanner.formatBpShort(activeBudget)}..."
+                updateStatus(msg)
+                android.util.Log.i("FCO_BUY", msg)
+            }
 
-            repeat(4) {
-                if (!performHumanTap(decPoint)) return false
-                delay(260L)
-            }
-            repeat(neededCount - 1) {
-                if (!performHumanTap(incPoint)) return false
-                delay(260L)
-            }
-            delay(400L)
+            val currentPrice = fodderScanner.scanBulkBuyCurrentPrice(priceShot)
+            if (currentPrice != activeBudget && !enter(0.639f, 0.688f, (activeBudget / 10_000L).toString())) return false
+
+            if (!setBulkBuyQuantity(activeQty)) return false
 
             suspend fun verifiedForm(): Bitmap? {
                 for (retry in 1..3) {
                     val form = requireScreen(UpgradeScreen.BULK_BUY)
                     if (form != null) {
-                        val priceOk = fodderScanner.scanBulkBuyCurrentPrice(form) == budget
-                        val ovrOk = fodderScanner.scanBulkBuyCurrentOvrRange(form) == (targetOvr to targetOvr)
-                        val gradeOk = fodderScanner.isBulkBuyOneToDiamond(form)
+                        val detectedPrice = fodderScanner.scanBulkBuyCurrentPrice(form)
+                        val detectedOvr = fodderScanner.scanBulkBuyCurrentOvrRange(form)
+                        val priceOk = detectedPrice == activeBudget
+                        val ovrOk = detectedOvr == (minOvr to targetMaxOvr)
+                        val gradeOk = fodderScanner.isBulkBuyLevelRange(form, buyMaxLevel)
                         val detectedQty = fodderScanner.scanBulkBuyQuantity(form)
-                        val qtyOk = (detectedQty == null || detectedQty == neededCount)
-                        if (priceOk && ovrOk && gradeOk && qtyOk && config.maxFodderBp == desiredBp && !fodderReady(form)) {
+                        val qtyOk = (detectedQty == null || detectedQty == activeQty)
+                        val readyNow = fodderReady(form)
+                        if (priceOk && ovrOk && gradeOk && qtyOk && config.maxFodderBp == desiredBp && !readyNow) {
                             return form
                         }
+                        android.util.Log.w(
+                            "FCO_BUY",
+                            "verifiedForm retry $retry/3 fail: price=$detectedPrice(exp=$activeBudget,ok=$priceOk), ovr=$detectedOvr(exp=($minOvr,$targetMaxOvr),ok=$ovrOk), gradeOk=$gradeOk, qty=$detectedQty(exp=$activeQty,ok=$qtyOk), ready=$readyNow"
+                        )
+                    } else {
+                        android.util.Log.w("FCO_BUY", "verifiedForm retry $retry/3 fail: không ở màn BULK_BUY")
                     }
                     if (retry < 3) delay(600L)
                 }
                 return null
             }
 
-            val maxAttemptsThisOvr = 3
+            val maxAttemptsThisOvr = 4
             var boughtThisOvr = false
 
+            // Helper xử lý chung khi chợ hết phôi ở dải OVR hiện tại (dù do popup BUY_UNAVAILABLE hay do nút Mua bị mờ)
+            // Trả về true nếu đã chọn đủ phôi từ kho sau khi nâng trần (thoát luôn performBulkBuyFodder = true)
+            suspend fun handleUnavailableAtAttempt(attempt: Int): Boolean {
+                val exhaustedAtMaxCap = (attempt >= 3 && activeBudget >= hardMaxBp && activeQty <= 1)
+                if (attempt < maxAttemptsThisOvr && !exhaustedAtMaxCap) {
+                    updateStatus("🔄 Chưa có phôi OVR $ovrRangeLabel ($attempt/$maxAttemptsThisOvr). Bấm 'Tìm kiếm lại' & điều chỉnh...")
+                    performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
+                    delay(1200L)
+                    return false
+                }
+                if (targetMaxOvr < currentMaxOvr) {
+                    updateStatus("⚠️ Chợ hết phôi OVR $ovrRangeLabel sau $attempt lần. Mở rộng OVRMax lên $minOvr..${targetMaxOvr + 1} (trần: $currentMaxOvr)...")
+                    delay(400L)
+                    return false
+                }
+                if (currentMaxOvr < maxAllowedCeiling) {
+                    val newCeiling = (currentMaxOvr + 1).coerceAtMost(maxAllowedCeiling)
+                    sessionMaxFodderOvr = newCeiling
+                    currentMaxOvr = newCeiling
+                    refreshUiFromConfig()
+                    if (newCeiling in sessionKnownEmptyInventoryOvrs) {
+                        val msg = "⚡ Chợ hết OVR $ovrRangeLabel. Đã biết kho không có OVR $newCeiling hợp lệ -> Mở rộng mua thẳng $minOvr..$newCeiling!"
+                        updateStatus(msg)
+                        android.util.Log.i("FCO_BUY", msg)
+                    } else {
+                        updateStatus("⚠️ Chợ hết phôi OVR $ovrRangeLabel sau $attempt lần. Tạm mở rộng trần phiên này lên $minOvr..$newCeiling (cho cả kho & chợ)...")
+                        if (performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) {
+                            delay(1000L)
+                            val ownedShot = requireScreen(UpgradeScreen.OWNED_FODDER)
+                            if (ownedShot != null) {
+                                val stillNeeded = neededFodderBatch(ownedShot)
+                                if (stillNeeded > 0) {
+                                    selectSafeFodderInOwnedTab(screenW, screenH, stillNeeded, minOvr, currentMaxOvr, 8)
+                                    val afterCheck = requireScreen(UpgradeScreen.OWNED_FODDER)
+                                    if (afterCheck != null) {
+                                        if (fodderReady(afterCheck) || fodderScanner.countEmptyFodderSlots(afterCheck) == 0) {
+                                            updateStatus("✅ Đã chọn đủ phôi từ kho sau khi nâng trần OVR lên $currentMaxOvr!")
+                                            return true
+                                        }
+                                        // Cập nhật lại số ô trống & số vạch còn thiếu thực tế sau khi lấy thêm từ kho
+                                        actualEmptySlots = fodderScanner.countEmptyFodderSlots(afterCheck).coerceIn(1, 5)
+                                        missingBarsForBuy = if (config.requireFullGauge) {
+                                            (5.0 - fodderScanner.measureFilledGaugeBars(afterCheck)).coerceIn(0.1, 5.0)
+                                        } else {
+                                            neededFodderBatch(afterCheck).coerceIn(1, actualEmptySlots).toDouble()
+                                        }
+                                        android.util.Log.i("FCO_BUY", "Cập nhật sau khi lấy thêm từ kho: emptySlots=$actualEmptySlots, missingBars=$missingBarsForBuy")
+                                    }
+                                }
+                            }
+                            performHumanTap(PointF(0.792f * screenW, 0.405f * screenH))
+                            delay(1100L)
+                        }
+                    }
+                } else {
+                    lastBuyFailure = "Dừng: Đã thử tìm mua phôi dải OVR $minOvr..$currentMaxOvr nhưng chợ đều hết hàng giá ≤ ${FodderSafetyScanner.formatBpShort(hardMaxBp)}."
+                    updateStatus(lastBuyFailure!!)
+                }
+                return false
+            }
+
             for (attempt in 1..maxAttemptsThisOvr) {
-                if (!fodderWorkActive() || !isGameForeground()) return false
+                if (!fodderWorkActive() || !isGameForeground()) {
+                    android.util.Log.w("FCO_BUY", "Dừng mua ở attempt $attempt: workActive=${fodderWorkActive()}, gameFg=${isGameForeground()}")
+                    return false
+                }
                 var form = verifiedForm() ?: run {
                     updateStatus("Dừng mua: Giá/OVR/cấp chưa khớp sau khi nhập.")
                     return false
                 }
+                // Sau khi gặp BUY_UNAVAILABLE và bấm 'Tìm kiếm lại', tự động leo thang giá (+20%) và/hoặc hạ qty xuống 1 để vợt phôi ngay trên dải OVR hiện tại
+                if (attempt > 1) {
+                    var refreshedFloor = scanFloorWithSpikeRetry(form)
+                    // Nếu đang đặt mua cụm nhiều con (qty > 1) mà giá sàn vượt trần an toàn -> hạ xuống qty = 1 trước rồi kiểm tra lại giá sàn
+                    // (tránh dừng oan khi chợ chỉ có 1-2 con giá rẻ dưới trần thay vì đủ cả cụm 5 con).
+                    if (refreshedFloor != null && refreshedFloor > hardMaxBp && activeQty > 1) {
+                        val dropMsg = "💡 Giá sàn cụm x$activeQty (${FodderSafetyScanner.formatBpShort(refreshedFloor)}) > ${FodderSafetyScanner.formatBpShort(hardMaxBp)} -> Hạ xuống x1 kiểm tra thẻ lẻ..."
+                        updateStatus(dropMsg)
+                        android.util.Log.i("FCO_BUY", dropMsg)
+                        activeQty = 1
+                        if (!setBulkBuyQuantity(1)) return false
+                        if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) return false
+                        delay(1300L)
+                        form = verifiedForm() ?: return false
+                        refreshedFloor = scanFloorWithSpikeRetry(form)
+                    }
+                    val adjustment = FodderBatchPlanner.planNextBulkBuyAttempt(
+                        failedAttempt = attempt - 1,
+                        currentBudgetBp = activeBudget,
+                        currentQuantity = activeQty,
+                        refreshedFloorBp = refreshedFloor,
+                        hardMaxBp = hardMaxBp
+                    )
+                    if (adjustment == null) {
+                        lastBuyFailure = "Dừng: Giá sàn mới của OVR $ovrRangeLabel (${FodderSafetyScanner.formatBpShort(refreshedFloor!!)}) vượt trần an toàn ${FodderSafetyScanner.formatBpShort(hardMaxBp)}."
+                        updateStatus(lastBuyFailure!!)
+                        android.util.Log.w("FCO_BUY", lastBuyFailure!!)
+                        return false
+                    }
+                    val budgetChanged = adjustment.nextBudgetBp > activeBudget
+                    val qtyChanged = adjustment.nextQuantity != activeQty
+                    if (budgetChanged || qtyChanged) {
+                        activeBudget = adjustment.nextBudgetBp
+                        carriedBudget = maxOf(carriedBudget, activeBudget)
+                        activeQty = adjustment.nextQuantity
+                        sessionEffectiveMaxBp = maxOf(sessionEffectiveMaxBp, activeBudget)
+                        val msg = "💡 Thử lại OVR $ovrRangeLabel ($attempt/$maxAttemptsThisOvr): ${adjustment.reason} -> ${FodderSafetyScanner.formatBpShort(activeBudget)} x$activeQty"
+                        updateStatus(msg)
+                        android.util.Log.i("FCO_BUY", "$msg (floor=${refreshedFloor?.let { FodderSafetyScanner.formatBpShort(it) } ?: "N/A"})")
+                        if (budgetChanged && !enter(0.639f, 0.688f, (activeBudget / 10_000L).toString())) return false
+                        if (qtyChanged && !setBulkBuyQuantity(activeQty)) return false
+                        form = verifiedForm() ?: return false
+                    }
+                }
                 if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) {
+                    android.util.Log.i("FCO_BUY", "Nút Mua chưa xanh -> bấm 'Tìm kiếm lại'...")
                     if (!performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))) return false
                     delay(1200L)
-                    form = verifiedForm() ?: return false
+                    form = verifiedForm() ?: run {
+                        android.util.Log.w("FCO_BUY", "Dừng mua: verifiedForm fail sau khi bấm Tìm kiếm lại")
+                        return false
+                    }
                 }
-                if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) return false
+                if (!fodderScanner.isGreenButtonAt(form, 0.680f, 0.968f)) {
+                    android.util.Log.w("FCO_BUY", "Nút Mua số lượng lớn vẫn mờ (hết hàng OVR $ovrRangeLabel, attempt $attempt/$maxAttemptsThisOvr)")
+                    val exhaustedAtMaxCap = (attempt >= 3 && activeBudget >= hardMaxBp && activeQty <= 1)
+                    if (handleUnavailableAtAttempt(attempt)) return true
+                    if (attempt >= maxAttemptsThisOvr || exhaustedAtMaxCap) break
+                    continue
+                }
+                android.util.Log.i("FCO_BUY", "Bấm nút Mua số lượng lớn (attempt $attempt/$maxAttemptsThisOvr, OVR=$ovrRangeLabel, qty=$activeQty, maxBp=$activeBudget)...")
                 if (!performHumanTap(PointF(0.680f * screenW, 0.968f * screenH))) return false
                 delay(1100L)
                 val confirm = requireScreen(UpgradeScreen.BUY_CONFIRM) ?: run {
                     updateStatus("Dừng mua: Không nhận được popup xác nhận.")
                     return false
                 }
-                if (config.maxFodderBp != desiredBp || !fodderScanner.isGreenButtonAt(confirm, 0.736f, 0.726f)) return false
+                val confirmGreen = fodderScanner.isGreenButtonAt(confirm, 0.736f, 0.726f)
+                if (config.maxFodderBp != desiredBp || !confirmGreen) {
+                    android.util.Log.w("FCO_BUY", "Dừng mua tại BUY_CONFIRM: bpChanged=${config.maxFodderBp != desiredBp}, confirmGreen=$confirmGreen")
+                    return false
+                }
+                android.util.Log.i("FCO_BUY", "Bấm Xác nhận trong popup BUY_CONFIRM...")
                 if (!performHumanTap(PointF(0.736f * screenW, 0.726f * screenH))) return false
 
                 var purchaseFailed = false
-                for (poll in 1..10) {
+                for (poll in 1..15) {
                     delay(900L)
-                    if (!isGameForeground()) return false
+                    if (!isGameForeground()) {
+                        android.util.Log.w("FCO_BUY", "Dừng chờ kết quả mua (poll=$poll): game không ở foreground")
+                        return false
+                    }
                     val result = takeScreenBitmapSafely() ?: continue
                     val resultScreen = fodderScanner.detectScreen(result)
+                    android.util.Log.d("FCO_BUY", "Chờ kết quả mua poll=$poll/15: screen=$resultScreen")
                     if (resultScreen == UpgradeScreen.BUY_UNAVAILABLE) {
                         purchaseFailed = true
                         performHumanTap(PointF(0.500f * screenW, 0.625f * screenH))
                         delay(700L)
-                        if (attempt < maxAttemptsThisOvr) {
-                            updateStatus("🔄 Chưa có phôi OVR $targetOvr ($attempt/$maxAttemptsThisOvr). Bấm 'Tìm kiếm lại' & thử tiếp...")
-                            performHumanTap(PointF(0.180f * screenW, 0.968f * screenH))
-                            delay(1500L)
-                        } else {
-                            // Đã hết 3 lần thử ở OVR này
-                            if (targetOvr < currentMaxOvr) {
-                                updateStatus("⚠️ Chợ hết phôi OVR $targetOvr sau $maxAttemptsThisOvr lần. Tự động nâng lên tìm OVR ${targetOvr + 1} (trần: $currentMaxOvr)...")
-                                delay(400L)
-                            } else {
-                                // Đã thử 3 lần ở mức trần hiện tại -> tự động nâng trần OVR lên 1!
-                                if (currentMaxOvr < maxAllowedCeiling) {
-                                    val newCeiling = config.incrementCeilingByOne(minOvr)
-                                    currentMaxOvr = newCeiling
-                                    refreshUiFromConfig()
-                                    updateStatus("⚠️ Chợ hết phôi OVR $targetOvr sau $maxAttemptsThisOvr lần. Tự động nâng trần OVR phôi lên $newCeiling (cho cả kho & chợ)...")
-
-                                    // Kiểm tra kho phôi với mức trần mới trước khi mua trên chợ
-                                    if (performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) {
-                                        delay(1000L)
-                                        val ownedShot = requireScreen(UpgradeScreen.OWNED_FODDER)
-                                        if (ownedShot != null) {
-                                            val stillNeeded = neededFodderBatch(ownedShot)
-                                            if (stillNeeded > 0) {
-                                                selectSafeFodderInOwnedTab(screenW, screenH, stillNeeded, minOvr, currentMaxOvr, 8)
-                                                val afterCheck = requireScreen(UpgradeScreen.OWNED_FODDER)
-                                                if (afterCheck != null && (fodderReady(afterCheck) || fodderScanner.countEmptyFodderSlots(afterCheck) == 0)) {
-                                                    updateStatus("✅ Đã chọn đủ phôi từ kho sau khi nâng trần OVR lên $currentMaxOvr!")
-                                                    return true
-                                                }
-                                            }
-                                        }
-                                        // Nếu kho vẫn chưa đủ phôi -> chuyển lại tab Mua số lượng lớn để tiếp tục mua OVR mới
-                                        performHumanTap(PointF(0.792f * screenW, 0.405f * screenH))
-                                        delay(1100L)
-                                    }
-                                } else {
-                                    lastBuyFailure = "Dừng: Đã thử tìm mua phôi từ OVR $minOvr đến trần tối đa $currentMaxOvr nhưng chợ đều hết hàng giá ≤ ${FodderSafetyScanner.formatBpShort(desiredBp)}."
-                                    updateStatus(lastBuyFailure!!)
-                                }
-                            }
-                        }
+                        if (handleUnavailableAtAttempt(attempt)) return true
                         break
                     }
                     if (resultScreen != UpgradeScreen.BUY_RESULT) continue
-                    if (!fodderScanner.isGreenButtonAt(result, 0.500f, 0.886f)) return false
-                    if (!performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))) return false
+                    val okBtnGreen = fodderScanner.isGreenButtonAt(result, 0.500f, 0.886f)
+                    if (!okBtnGreen) {
+                        android.util.Log.i("FCO_BUY", "Thấy BUY_RESULT (poll=$poll) nhưng nút Xác nhận chưa xanh (đang chạy hiệu ứng) -> chờ thêm...")
+                        continue
+                    }
+                    if (isRunning) {
+                        val (boughtCostBp, boughtCount) = fodderScanner.scanBulkBuyResultCost(result)
+                        if (boughtCostBp != null && boughtCostBp > 0L) {
+                            costTracker.recordFodderPurchase(boughtCostBp, boughtCount ?: activeQty)
+                            val perCard = boughtCostBp / (boughtCount ?: activeQty).coerceAtLeast(1)
+                            val remembered = ((((perCard * 1.12).toLong() + 99_999L) / 100_000L) * 100_000L).coerceIn(baseBudget, hardMaxBp)
+                            sessionLastMatchedBpByOvr[minOvr] = remembered
+                        } else {
+                            // OCR không đọc được tổng tiền: ghi theo mức trần đã đặt (ước tính trên) để thống kê
+                            // không bị thiếu một lượt mua.
+                            val estimatedCount = boughtCount ?: activeQty
+                            val estimatedCost = activeBudget * estimatedCount.coerceAtLeast(1)
+                            android.util.Log.w("FCO_COST", "Không đọc được tổng tiền chiêu mộ -> ghi ước tính ${FodderSafetyScanner.formatBpShort(estimatedCost)} ($estimatedCount phôi x trần ${FodderSafetyScanner.formatBpShort(activeBudget)})")
+                            costTracker.recordFodderPurchase(estimatedCost, estimatedCount)
+                            sessionLastMatchedBpByOvr[minOvr] = activeBudget
+                        }
+                    }
+                    sessionKnownEmptyInventoryOvrs.clear()
+                    android.util.Log.i("FCO_BUY", "BUY_RESULT sẵn sàng (poll=$poll) -> bấm Xác nhận (0.500, 0.886)...")
+                    if (!performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))) {
+                        android.util.Log.w("FCO_BUY", "Bấm Xác nhận BUY_RESULT thất bại")
+                        return false
+                    }
                     delay(1200L)
 
                     var settledScreen: UpgradeScreen = UpgradeScreen.UNKNOWN
-                    for (closeWait in 1..4) {
+                    for (closeWait in 1..5) {
                         val after = takeScreenBitmapSafely() ?: continue
                         settledScreen = fodderScanner.detectScreen(after)
+                        android.util.Log.d("FCO_BUY", "Đóng BUY_RESULT closeWait=$closeWait/5: screen=$settledScreen")
                         if (settledScreen == UpgradeScreen.OWNED_FODDER || settledScreen == UpgradeScreen.BULK_BUY) {
                             break
                         }
                         if (settledScreen == UpgradeScreen.BUY_RESULT) {
-                            performHumanTap(PointF(0.500f * screenW, 0.886f * screenH))
+                            val tapPt = if (closeWait <= 3) PointF(0.500f * screenW, 0.886f * screenH)
+                            else PointF(0.895f * screenW, 0.145f * screenH)
+                            android.util.Log.i("FCO_BUY", "BUY_RESULT vẫn mở -> bấm lại (${tapPt.x.roundToInt()}, ${tapPt.y.roundToInt()})...")
+                            performHumanTap(tapPt)
                         }
                         delay(800L)
                     }
@@ -1349,19 +2022,27 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                         if (!performHumanTap(PointF(0.180f * screenW, 0.405f * screenH))) return false
                         delay(1200L)
                     }
-                    if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) return false
+                    if (requireScreen(UpgradeScreen.OWNED_FODDER) == null) {
+                        android.util.Log.w("FCO_BUY", "Dừng sau khi mua: không trở lại được OWNED_FODDER (settledScreen=$settledScreen)")
+                        return false
+                    }
+                    android.util.Log.i("FCO_BUY", "Mua thành công OVR $ovrRangeLabel (x$activeQty) và đã về lại kho OWNED_FODDER.")
                     boughtThisOvr = true
                     break
                 }
                 if (boughtThisOvr) return true
-                if (purchaseFailed && attempt >= maxAttemptsThisOvr) {
+                if (!purchaseFailed) {
+                    android.util.Log.w("FCO_BUY", "Hết 15 nhịp poll chờ kết quả mua mà chưa nhận được BUY_RESULT/BUY_UNAVAILABLE (attempt=$attempt)")
+                }
+                val exhaustedAtMaxCap = (attempt >= 3 && activeBudget >= hardMaxBp && activeQty <= 1)
+                if (purchaseFailed && (attempt >= maxAttemptsThisOvr || exhaustedAtMaxCap)) {
                     break
                 }
             }
             if (lastBuyFailure != null) {
                 return false
             }
-            targetOvr++
+            targetMaxOvr++
         }
         return false
     }
@@ -1497,7 +2178,7 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
     }
 
     private suspend fun captureOnce(): Bitmap? = suspendCancellableCoroutine { cont ->
-        val executor: Executor = Executor { command -> command.run() }
+        val executor: Executor = Dispatchers.Default.asExecutor()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             executor,
@@ -1509,7 +2190,18 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                     val softCopy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
                     hwBitmap?.recycle()
                     hwBuffer.close()
-                    if (cont.isActive) cont.resume(softCopy)
+                    // Cắt phần dư ở đầu màn hình (máy cao hơn tỉ lệ chuẩn) để tọa độ chuẩn hóa khớp vùng game.
+                    val result = softCopy?.let { full ->
+                        val off = GameViewport.topOffset(full.width, full.height)
+                        if (off > 0 && full.height - off > 100) {
+                            val cropped = Bitmap.createBitmap(full, 0, off, full.width, full.height - off)
+                            if (cropped !== full) full.recycle()
+                            cropped
+                        } else {
+                            full
+                        }
+                    }
+                    if (cont.isActive) cont.resume(result)
                 }
 
                 override fun onFailure(errorCode: Int) {
@@ -1524,11 +2216,13 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
             cont.resume(false)
             return@suspendCancellableCoroutine
         }
-        val (screenW, screenH) = getScreenSize()
+        // pt tính theo vùng game; cộng bù phần dư ở đầu để ra tọa độ màn hình thật.
+        val (screenW, screenH) = getRealScreenSize()
+        val topOffset = GameViewport.topOffset(screenW, screenH)
         val jitterX = Random.nextInt(-4, 5)
         val jitterY = Random.nextInt(-4, 5)
         val finalX = (pt.x + jitterX).coerceIn(5f, (screenW - 5).toFloat())
-        val finalY = (pt.y + jitterY).coerceIn(5f, (screenH - 5).toFloat())
+        val finalY = (pt.y + topOffset + jitterY).coerceIn(5f, (screenH - 5).toFloat())
         val duration = Random.nextLong(50L, 90L)
 
         val path = Path().apply { moveTo(finalX, finalY) }
@@ -1554,45 +2248,71 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
     }
 
-    private suspend fun checkAndUnlockGameBoosterIfNeeded(screenW: Int, screenH: Int) {
-        val shot = takeScreenBitmapSafely() ?: return
-        val text = fodderScanner.readScreenText(shot).lowercase()
-        if ("keo bieu tuong" in text || "mo khoa" in text || "khoa de mo" in text) {
-            android.util.Log.i("FCO_BUY", "Game Booster touch protection detected -> Swiping to unlock...")
-            val path = Path().apply {
-                moveTo(0.50f * screenW, 0.50f * screenH)
-                lineTo(0.85f * screenW, 0.50f * screenH)
+    private suspend fun checkAndUnlockGameBoosterIfNeeded(
+        screenW: Int,
+        screenH: Int,
+        existingShot: Bitmap? = null
+    ): Boolean {
+        val shot = existingShot ?: takeScreenBitmapSafely() ?: return false
+        val isDimmed = fodderScanner.isGameBoosterDimmed(shot)
+        val hasLockText = if (!isDimmed) {
+            // Chỉ kiểm tra text khi chưa xác định bị tối (tránh gọi OCR thừa ở vòng lặp chính)
+            existingShot == null && run {
+                val text = UpgradeScreen.normalize(fodderScanner.readScreenText(shot))
+                "keo bieu tuong" in text || "de mo khoa" in text || "khoa de mo" in text
             }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
-                .build()
-            suspendCancellableCoroutine<Unit> { cont ->
-                dispatchGesture(gesture, object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) { cont.resume(Unit) }
-                    override fun onCancelled(gestureDescription: GestureDescription?) { cont.resume(Unit) }
-                }, null)
-            }
-            delay(500L)
+        } else {
+            false
         }
+
+        if (!isDimmed && !hasLockText) return false
+
+        updateStatus("🔓 Phát hiện Game Booster khóa màn hình -> Đang tự mở khóa...")
+        android.util.Log.i("FCO_STATUS", "Game Booster touch protection detected (dimmed=$isDimmed, lockText=$hasLockText) -> Unlocking...")
+
+        repeat(2) { attempt ->
+            // Bước 1: Chạm nhẹ giữa màn hình để đánh thức biểu tượng ổ khóa nếu đang tối đen
+            if (isDimmed && attempt == 0) {
+                dispatchSimpleGesture(
+                    Path().apply { moveTo(0.50f * screenW, 0.50f * screenH) },
+                    durationMs = 70L
+                )
+                delay(450L)
+            }
+
+            // Bước 2: Kéo biểu tượng ổ khóa từ tâm (0.50, 0.50) ra mép phải (0.90, 0.50)
+            val dragPath = Path().apply {
+                moveTo(0.50f * screenW, 0.50f * screenH)
+                lineTo(0.90f * screenW, 0.50f * screenH)
+            }
+            dispatchSimpleGesture(dragPath, durationMs = 450L)
+            delay(650L)
+
+            val verifyShot = takeScreenBitmapSafely()
+            if (verifyShot != null && !fodderScanner.isGameBoosterDimmed(verifyShot)) {
+                val verifyText = UpgradeScreen.normalize(fodderScanner.readScreenText(verifyShot))
+                if ("keo bieu tuong" !in verifyText && "de mo khoa" !in verifyText) {
+                    updateStatus("🔓 Đã mở khóa Game Booster thành công!")
+                    return true
+                }
+            }
+            // Nếu lần 1 chưa mở được, thử chạm đánh thức lại rồi kéo hướng xuống
+            dispatchSimpleGesture(
+                Path().apply { moveTo(0.50f * screenW, 0.50f * screenH) },
+                durationMs = 70L
+            )
+            delay(450L)
+        }
+        return true
     }
 
-    private suspend fun performFodderListScrollDown(screenW: Int, screenH: Int): Boolean =
+    private suspend fun dispatchSimpleGesture(path: Path, durationMs: Long): Boolean =
         suspendCancellableCoroutine { cont ->
-            if (!isGameForeground()) {
-                cont.resume(false)
-                return@suspendCancellableCoroutine
-            }
-            val x = 0.50f * screenW
-            val startY = 0.78f * screenH
-            val endY = 0.55f * screenH
-            val path = Path().apply {
-                moveTo(x, startY)
-                lineTo(x, endY)
-            }
+            // path tính theo vùng game; dịch xuống để ra tọa độ màn hình thật.
+            path.offset(0f, gameTopOffsetPx().toFloat())
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 380L))
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
                 .build()
-
             val dispatched = dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
@@ -1610,94 +2330,86 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 cont.resume(false)
             }
         }
+
+    private suspend fun performFodderListScrollDown(screenW: Int, screenH: Int): Boolean =
+        performFodderListSwipe(screenW, screenH, startYRatio = 0.78f, endYRatio = 0.55f, durationMs = 340L, holdEndMs = 140L)
 
     private suspend fun performFodderListFastScrollDown(screenW: Int, screenH: Int): Boolean =
-        suspendCancellableCoroutine { cont ->
-            if (!isGameForeground()) {
-                cont.resume(false)
-                return@suspendCancellableCoroutine
-            }
-            val x = 0.50f * screenW
-            val startY = 0.85f * screenH
-            val endY = 0.48f * screenH
-            val path = Path().apply {
-                moveTo(x, startY)
-                lineTo(x, endY)
-            }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
-                .build()
-
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null
-            )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
-            }
-        }
+        performFodderListSwipe(screenW, screenH, startYRatio = 0.85f, endYRatio = 0.48f, durationMs = 260L, holdEndMs = 160L)
 
     private suspend fun performFodderListScrollUp(screenW: Int, screenH: Int): Boolean =
-        suspendCancellableCoroutine { cont ->
-            if (!isGameForeground()) {
-                cont.resume(false)
-                return@suspendCancellableCoroutine
-            }
-            val x = 0.50f * screenW
-            val startY = 0.55f * screenH
-            val endY = 0.78f * screenH
-            val path = Path().apply {
-                moveTo(x, startY)
-                lineTo(x, endY)
-            }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 380L))
-                .build()
-
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null
-            )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
-            }
-        }
+        performFodderListSwipe(screenW, screenH, startYRatio = 0.55f, endYRatio = 0.78f, durationMs = 340L, holdEndMs = 140L)
 
     private suspend fun performFodderListFastScrollUp(screenW: Int, screenH: Int): Boolean =
-        suspendCancellableCoroutine { cont ->
-            if (!isGameForeground()) {
-                cont.resume(false)
-                return@suspendCancellableCoroutine
-            }
-            val x = 0.50f * screenW
-            val startY = 0.48f * screenH
-            val endY = 0.85f * screenH
-            val path = Path().apply {
-                moveTo(x, startY)
-                lineTo(x, endY)
-            }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
-                .build()
+        performFodderListSwipe(screenW, screenH, startYRatio = 0.48f, endYRatio = 0.85f, durationMs = 260L, holdEndMs = 160L)
 
+    /**
+     * Kéo danh sách kho theo kiểu drag-and-hold (giữ tay đứng yên ở điểm cuối 140-160ms trước khi nhấc lên)
+     * để triệt tiêu hoàn toàn quán tính fling, giúp danh sách dừng đứng im ngay lập tức và không bao giờ
+     * trôi dòng gây chọn nhầm phôi đắt tiền kế tiếp.
+     */
+    private suspend fun performFodderListSwipe(
+        screenW: Int,
+        screenH: Int,
+        startYRatio: Float,
+        endYRatio: Float,
+        durationMs: Long,
+        holdEndMs: Long = 140L
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        if (!isGameForeground()) {
+            cont.resume(false)
+            return@suspendCancellableCoroutine
+        }
+        val x = 0.50f * screenW
+        val topOffset = gameTopOffsetPx().toFloat()
+        val startY = topOffset + startYRatio * screenH
+        val endY = topOffset + endYRatio * screenH
+        val movePath = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && holdEndMs > 0L) {
+            val moveStroke = GestureDescription.StrokeDescription(movePath, 0L, durationMs, true)
+            val holdPath = Path().apply {
+                moveTo(x, endY)
+                lineTo(x, endY + 0.5f)
+            }
+            val moveGesture = GestureDescription.Builder().addStroke(moveStroke).build()
+            val dispatched = dispatchGesture(
+                moveGesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        val holdStroke = moveStroke.continueStroke(holdPath, 0L, holdEndMs, false)
+                        val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
+                        val holdOk = dispatchGesture(
+                            holdGesture,
+                            object : GestureResultCallback() {
+                                override fun onCompleted(gd: GestureDescription?) {
+                                    if (cont.isActive) cont.resume(true)
+                                }
+
+                                override fun onCancelled(gd: GestureDescription?) {
+                                    if (cont.isActive) cont.resume(false)
+                                }
+                            },
+                            null
+                        )
+                        if (!holdOk && cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                },
+                null
+            )
+            if (!dispatched && cont.isActive) {
+                cont.resume(false)
+            }
+        } else {
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(movePath, 0L, durationMs))
+                .build()
             val dispatched = dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
@@ -1715,10 +2427,69 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
                 cont.resume(false)
             }
         }
+    }
 
     private fun randomJitterDelay(baseMs: Long): Long {
         val delta = Random.nextLong(-80L, 120L)
         return (baseMs + delta).coerceAtLeast(180L)
+    }
+
+    private fun notifyTelegramUpgradeSuccess(
+        fromLevel: Int?,
+        toLevel: Int?,
+        ovr: Int?,
+        attempts: Int,
+        reachedTarget: Boolean,
+        costReport: CostReportSnapshot? = null
+    ) {
+        if (!config.isTelegramReady()) return
+        val token = config.telegramBotToken
+        val chatId = config.telegramChatId
+        val targetLevel = config.targetLevel
+        val message = TelegramNotifier.formatUpgradeSuccessMessage(
+            fromLevel = fromLevel,
+            toLevel = toLevel,
+            targetLevel = targetLevel,
+            ovr = ovr,
+            attempts = attempts,
+            reachedTarget = reachedTarget,
+            costReport = costReport
+        )
+        serviceScope.launch(Dispatchers.IO) {
+            val result = TelegramNotifier.sendMessage(token, chatId, message)
+            if (!result.success) {
+                android.util.Log.w("FCO_TELEGRAM", "Không gửi được báo Telegram: ${result.message}")
+            }
+        }
+    }
+
+    private fun notifyTelegramFailureCostReport(
+        currentLevel: Int?,
+        ovr: Int?,
+        costReport: CostReportSnapshot
+    ) {
+        if (!config.isTelegramReady()) {
+            android.util.Log.w("FCO_TELEGRAM", "Bỏ qua báo chi phí thất bại: Telegram chưa bật hoặc thiếu Token/Chat ID")
+            return
+        }
+        val token = config.telegramBotToken
+        val chatId = config.telegramChatId
+        val targetLevel = config.targetLevel
+        val message = TelegramNotifier.formatFailureCostReportMessage(
+            currentLevel = currentLevel,
+            targetLevel = targetLevel,
+            ovr = ovr,
+            costReport = costReport
+        )
+        android.util.Log.i("FCO_TELEGRAM", "Đang gửi báo cáo chi phí ${costReport.periodFailures} lần thất bại về Telegram...")
+        serviceScope.launch(Dispatchers.IO) {
+            val result = TelegramNotifier.sendMessage(token, chatId, message)
+            if (result.success) {
+                android.util.Log.i("FCO_TELEGRAM", "Đã gửi báo cáo chi phí thất bại Telegram thành công!")
+            } else {
+                android.util.Log.w("FCO_TELEGRAM", "Không gửi được báo chi phí thất bại Telegram: ${result.message}")
+            }
+        }
     }
 
     private fun notifyGoalOrAlert(isGoal: Boolean) {
@@ -1743,9 +2514,25 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         }
     }
 
-    private fun getScreenSize(): Pair<Int, Int> {
+    /** Kích thước màn hình thật (px), dùng để chặn tọa độ gửi ra hệ thống. */
+    private fun getRealScreenSize(): Pair<Int, Int> {
         val bounds = windowManager.currentWindowMetrics.bounds
         return Pair(bounds.width().coerceAtLeast(100), bounds.height().coerceAtLeast(100))
+    }
+
+    /** Số px dư ở đầu màn hình thật, nằm ngoài vùng game (xem [GameViewport]). */
+    private fun gameTopOffsetPx(): Int {
+        val (w, h) = getRealScreenSize()
+        return GameViewport.topOffset(w, h)
+    }
+
+    /**
+     * Kích thước VÙNG GAME (đã bỏ phần dư ở đầu): khớp với ảnh chụp đã cắt trong [captureOnce].
+     * Mọi tọa độ chuẩn hóa nhân với kích thước này, rồi [performHumanTap] / swipe cộng bù [gameTopOffsetPx].
+     */
+    private fun getScreenSize(): Pair<Int, Int> {
+        val (w, h) = getRealScreenSize()
+        return Pair(w, (h - GameViewport.topOffset(w, h)).coerceAtLeast(100))
     }
 
     fun hideOverlay() {
@@ -1759,6 +2546,15 @@ class AutoUpgradeService : AccessibilityService(), FloatingControlOverlay.Listen
         if (::controlOverlay.isInitialized) {
             controlOverlay.showByUser()
         }
+    }
+
+    fun resetCostTracker() {
+        if (::costTracker.isInitialized) {
+            costTracker.reset()
+        }
+        cachedBpProtectionCostBp = null
+        cachedBpProtectionLevel = null
+        android.util.Log.i("FCO_COST", "Đã reset bộ đếm chi phí & số lần nâng cấp về 0.")
     }
 
     fun isOverlayVisible(): Boolean {

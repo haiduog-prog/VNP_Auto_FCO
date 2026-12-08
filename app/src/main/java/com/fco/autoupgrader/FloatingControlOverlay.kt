@@ -31,6 +31,7 @@ class FloatingControlOverlay(
     private val config: UpgradeConfig,
     private val getScreenSize: () -> Pair<Int, Int>,
     private val getLastDetectedOvr: () -> Int,
+    private val getSessionMaxOvr: () -> Int = { 0 },
     private val listener: Listener
 ) {
 
@@ -41,6 +42,7 @@ class FloatingControlOverlay(
         fun onToggleCalibration(): Boolean
         fun onCaptureTemplate(level: Int)
         fun onUserRequestHideOverlay()
+        fun onUserUpdatedCeiling() {}
     }
 
     private var floatingRoot: View? = null
@@ -57,7 +59,10 @@ class FloatingControlOverlay(
     private var btnFodderCount: Button? = null
     private var btnMaxBp: Button? = null
     private var btnOvrDelta: Button? = null
+    private var btnFodderLevelCap: Button? = null
+    private var btnBuyOvrCap: Button? = null
     private var btnAutoBuy: Button? = null
+    private var btnBpProtection: Button? = null
     private var btnToggleMarkers: Button? = null
 
     private var isCollapsed = false
@@ -383,7 +388,7 @@ class FloatingControlOverlay(
         }
 
         val maxBpBtn = makeLargeGridButton(
-            textStr = "💰 Giá phôi <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}",
+            textStr = "💰 Giá: ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)} (<= ${FodderSafetyScanner.formatBpShort(UpgradeConfig.computeHardMaxBp(config.maxFodderBp))})",
             bgHex = "#9E6A03",
             heightDp = 33,
             textSizeSp = 11.5f,
@@ -394,8 +399,9 @@ class FloatingControlOverlay(
             val nextBp = presets[(curIdx + 1) % presets.size]
             config.maxFodderBp = nextBp
             val label = FodderSafetyScanner.formatBpShort(nextBp)
-            (it as Button).text = "💰 Giá phôi <= $label"
-            updateStatus("Bảo vệ BP: Chỉ mua & lấy phôi có Giá <= $label BP")
+            val capLabel = FodderSafetyScanner.formatBpShort(UpgradeConfig.computeHardMaxBp(nextBp))
+            (it as Button).text = "💰 Giá: $label (<= $capLabel)"
+            updateStatus("Bảo vệ BP: Giá phôi $label (Trần tự mua an toàn <= $capLabel)")
         }
         btnMaxBp = maxBpBtn
 
@@ -413,6 +419,59 @@ class FloatingControlOverlay(
         gridRow2.addView(maxBpBtn)
         gridRow2.addView(ovrDeltaBtn)
         cfgBox.addView(gridRow2)
+
+        // Hàng cấp thẻ phôi: kết hợp với trần OVR (phôi phải thỏa cả hai điều kiện)
+        val levelCapRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        val levelCapBtn = makeLargeGridButton(
+            textStr = config.getFodderLevelCapLabel(),
+            bgHex = if (config.isFodderLevelLimited()) "#8957E5" else "#6E7681",
+            heightDp = 33,
+            textSizeSp = 11.5f,
+            marginEndDp = 0
+        ) {
+            config.cycleFodderCardLevel()
+            val limited = config.isFodderLevelLimited()
+            (it as Button).text = config.getFodderLevelCapLabel()
+            it.background = createRoundedBg(if (limited) "#8957E5" else "#6E7681", 10)
+            updateStatus(
+                if (limited) "Phôi chỉ được chọn khi OVR không vượt trần VÀ cấp thẻ <= +${config.maxFodderCardLevel}"
+                else "Không giới hạn cấp thẻ phôi (chỉ xét trần OVR)"
+            )
+        }
+        btnFodderLevelCap = levelCapBtn
+        levelCapRow.addView(levelCapBtn)
+        cfgBox.addView(levelCapRow)
+
+        // Hàng OVR tối đa khi mua ở chợ (trần cứng riêng cho việc mua)
+        val buyOvrRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(5)
+            }
+        }
+        val buyOvrBtn = makeLargeGridButton(
+            textStr = config.getBuyOvrCapLabel(),
+            bgHex = if (config.isBuyOvrLimited()) "#BF8700" else "#6E7681",
+            heightDp = 33,
+            textSizeSp = 11.5f,
+            marginEndDp = 0
+        ) {
+            showCeilingInputDialog(forBuy = true)
+        }
+        btnBuyOvrCap = buyOvrBtn
+        buyOvrRow.addView(buyOvrBtn)
+        cfgBox.addView(buyOvrRow)
 
         // Hàng 3: Chế độ Tự Mua Phôi + Nút Mua Phôi Ngay
         val buyRow = LinearLayout(context).apply {
@@ -460,7 +519,7 @@ class FloatingControlOverlay(
         buyRow.addView(testBuyNowBtn)
         cfgBox.addView(buyRow)
 
-        // Hàng 4: Bảo vệ cấp độ bằng BP khi đập >= +8
+        // Hàng 4: Bảo vệ cấp độ bằng BP (TẮT / >= +5 / >= +8)
         val bpProtRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -471,18 +530,22 @@ class FloatingControlOverlay(
             }
         }
         val bpProtBtn = makeLargeGridButton(
-            textStr = if (config.enableBpProtectionForHighLevel) "🛡️ Bảo vệ BP (>=+8): BẬT" else "🛡️ Bảo vệ BP (>=+8): TẮT",
+            textStr = config.getBpProtectionButtonLabel(),
             bgHex = if (config.enableBpProtectionForHighLevel) "#238636" else "#6E7681",
             heightDp = 33,
             textSizeSp = 11.5f,
             marginEndDp = 0
         ) {
-            config.enableBpProtectionForHighLevel = !config.enableBpProtectionForHighLevel
+            config.cycleBpProtectionOption()
             val isOn = config.enableBpProtectionForHighLevel
-            (it as Button).text = if (isOn) "🛡️ Bảo vệ BP (>=+8): BẬT" else "🛡️ Bảo vệ BP (>=+8): TẮT"
+            (it as Button).text = config.getBpProtectionButtonLabel()
             it.background = createRoundedBg(if (isOn) "#238636" else "#6E7681", 10)
-            updateStatus("Bảo vệ BP (thẻ >= +8): " + if (isOn) "BẬT (Bắt buộc bật 100% trước khi đập)" else "TẮT")
+            updateStatus(
+                if (isOn) "Bảo vệ BP (thẻ >= +${config.bpProtectionMinLevel}): BẬT (Bắt buộc bật 100% trước khi đập)"
+                else "Bảo vệ BP: TẮT"
+            )
         }
+        btnBpProtection = bpProtBtn
         bpProtRow.addView(bpProtBtn)
         cfgBox.addView(bpProtRow)
 
@@ -738,12 +801,20 @@ class FloatingControlOverlay(
         floatingRoot?.post {
             btnTargetLevel?.text = "🎯 Đích dừng: +${config.targetLevel}"
             btnFodderCount?.text = config.getGaugeModeLabel()
-            btnMaxBp?.text = "💰 Giá phôi <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}"
-            btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(getLastDetectedOvr())}"
+            btnMaxBp?.text = "💰 Giá: ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)} (<= ${FodderSafetyScanner.formatBpShort(UpgradeConfig.computeHardMaxBp(config.maxFodderBp))})"
+            btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(getLastDetectedOvr(), getSessionMaxOvr())}"
+            btnFodderLevelCap?.text = config.getFodderLevelCapLabel()
+            btnFodderLevelCap?.background = createRoundedBg(if (config.isFodderLevelLimited()) "#8957E5" else "#6E7681", 10)
+            btnBuyOvrCap?.text = config.getBuyOvrCapLabel()
+            btnBuyOvrCap?.background = createRoundedBg(if (config.isBuyOvrLimited()) "#BF8700" else "#6E7681", 10)
             btnAutoBuy?.text = "🛒 Tự mua: ${config.getAutoBuyShortLabel()}"
             btnAutoBuy?.background = createRoundedBg(getAutoBuyButtonColor(config.autoBuyMode), 10)
+            val bpOn = config.enableBpProtectionForHighLevel
+            btnBpProtection?.text = config.getBpProtectionButtonLabel()
+            btnBpProtection?.background = createRoundedBg(if (bpOn) "#238636" else "#6E7681", 10)
             val cardOvr = getLastDetectedOvr()
-            val phoiLabel = if (cardOvr >= 50) "$cardOvr..${config.getMaxFodderOvr(cardOvr)}" else config.getFodderCeilingLabel(0)
+            val effectiveMax = maxOf(config.getMaxFodderOvr(cardOvr), getSessionMaxOvr())
+            val phoiLabel = if (cardOvr >= 50) "$cardOvr..$effectiveMax" else config.getFodderCeilingLabel(0, getSessionMaxOvr())
             updateStatus(
                 "Đích: +${config.targetLevel} | ${config.getGaugeModeLabel()} | Phôi: $phoiLabel (<= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)})"
             )
@@ -753,7 +824,7 @@ class FloatingControlOverlay(
     private var inputDialogView: View? = null
 
     @SuppressLint("SetTextI18n")
-    fun showCeilingInputDialog() {
+    fun showCeilingInputDialog(forBuy: Boolean = false) {
         if (inputDialogView != null) return
 
         val (screenW, _) = getScreenSize()
@@ -785,7 +856,7 @@ class FloatingControlOverlay(
         }
 
         val title = TextView(context).apply {
-            text = "🛡️ Nhập Mức Trần OVR Phôi"
+            text = if (forBuy) "🛒 OVR Tối Đa Khi Mua Phôi" else "🛡️ Nhập Mức Trần OVR Phôi"
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -795,7 +866,11 @@ class FloatingControlOverlay(
 
         val cardDesc = if (currentCardOvr >= 50) "Thẻ đang đập OVR: $currentCardOvr\n" else ""
         val helper = TextView(context).apply {
-            text = "${cardDesc}Nhập chỉ số OVR tối đa cho phép dùng (ví dụ: 110, 112, 115) hoặc số chênh lệch +N (ví dụ: 2)."
+            text = if (forBuy) {
+                "${cardDesc}Chợ tìm thẳng dải OVR từ thẻ đang đập đến mức này (không thử từng mức) và không bao giờ mua vượt. Vẫn bị chặn bởi Trần phôi. Nhập 0 để tắt (tìm từ hẹp ra rộng theo trần)."
+            } else {
+                "${cardDesc}Nhập chỉ số OVR tối đa cho phép dùng (ví dụ: 110, 112, 115) hoặc số chênh lệch +N (ví dụ: 2)."
+            }
             textSize = 11.5f
             setTextColor(Color.parseColor("#8B949E"))
             gravity = Gravity.CENTER
@@ -804,8 +879,8 @@ class FloatingControlOverlay(
         }
 
         val inputField = EditText(context).apply {
-            val curCeiling = config.getMaxFodderOvr(currentCardOvr)
-            setText(if (curCeiling > 0) curCeiling.toString() else "110")
+            val curCeiling = if (forBuy) config.maxBuyOvr else config.getMaxFodderOvr(currentCardOvr)
+            setText(if (curCeiling > 0) curCeiling.toString() else if (forBuy) "0" else "110")
             textSize = 22f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#58A6FF"))
@@ -841,12 +916,17 @@ class FloatingControlOverlay(
             orientation = LinearLayout.HORIZONTAL
         }
         val baseOvr = if (currentCardOvr >= 50) currentCardOvr else 108
-        val quickList = listOf(baseOvr, baseOvr + 1, baseOvr + 2, baseOvr + 3, baseOvr + 4, 110, 112, 115).distinct()
+        val quickList = if (forBuy) {
+            listOf(0, baseOvr, baseOvr + 2, baseOvr + 5, baseOvr + 10, baseOvr + 15, baseOvr + 18, baseOvr + 20)
+                .filter { it == 0 || it <= UpgradeConfig.MAX_BUY_OVR }.distinct()
+        } else {
+            listOf(baseOvr, baseOvr + 1, baseOvr + 2, baseOvr + 3, baseOvr + 4, 110, 112, 115).distinct()
+        }
         for (v in quickList) {
             val chip = TextView(context).apply {
                 isClickable = true
                 isFocusable = false
-                text = if (v == baseOvr) "$v (+0)" else if (v <= baseOvr + 5) "$v (+${v - baseOvr})" else "$v"
+                text = if (v == 0) "Tắt" else if (v == baseOvr) "$v (+0)" else if (v <= baseOvr + 5 || forBuy) "$v (+${v - baseOvr})" else "$v"
                 textSize = 11f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(Color.parseColor("#58A6FF"))
@@ -905,10 +985,12 @@ class FloatingControlOverlay(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.4f)
             setOnClickListener {
                 val textVal = inputField.text.toString()
-                val (ok, msg) = config.setCeilingFromInput(textVal, getLastDetectedOvr())
+                val (ok, msg) = if (forBuy) config.setBuyOvrCapFromInput(textVal)
+                else config.setCeilingFromInput(textVal, getLastDetectedOvr())
                 if (ok) {
+                    if (!forBuy) listener.onUserUpdatedCeiling()
                     val cardOvr = getLastDetectedOvr()
-                    btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(cardOvr)}"
+                    btnOvrDelta?.text = "🛡️ ${config.getFodderCeilingLabel(cardOvr, getSessionMaxOvr())}"
                     updateStatus(msg)
                     dismissCeilingInputDialog()
                     refreshFromConfig()

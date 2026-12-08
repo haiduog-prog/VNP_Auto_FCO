@@ -8,21 +8,55 @@ import android.graphics.Rect
 import android.graphics.RectF
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 class UpgradeConfig(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("fco_upgrader_v3_prefs", Context.MODE_PRIVATE)
     private val templateDir = File(context.filesDir, "card_templates").apply { mkdirs() }
+    private val templateCache = ConcurrentHashMap<Int, Bitmap>()
 
     var targetLevel: Int
         get() = prefs.getInt("target_level", 5).coerceIn(2, 13)
         set(value) = prefs.edit().putInt("target_level", value.coerceIn(2, 13)).apply()
 
-    // Bật bảo vệ cấp độ nâng bằng BP khi thẻ đang đập >= +8 (Mặc định: true)
+    // Bật bảo vệ cấp độ nâng bằng BP khi thẻ đang đập >= bpProtectionMinLevel (Mặc định: true)
     var enableBpProtectionForHighLevel: Boolean
         get() = prefs.getBoolean("enable_bp_protection_high_level", true)
         set(value) = prefs.edit().putBoolean("enable_bp_protection_high_level", value).apply()
+
+    // Mốc cấp thẻ bắt đầu bắt buộc bật bảo vệ BP 100% (Mặc định: +5, hỗ trợ +5..+12)
+    var bpProtectionMinLevel: Int
+        get() = prefs.getInt("bp_protection_min_level", 5).coerceIn(5, 12)
+        set(value) = prefs.edit().putInt("bp_protection_min_level", value.coerceIn(5, 12)).apply()
+
+    fun isBpProtectionRequiredFor(cardLevel: Int): Boolean {
+        return enableBpProtectionForHighLevel && cardLevel >= bpProtectionMinLevel
+    }
+
+    fun getBpProtectionButtonLabel(): String {
+        return if (enableBpProtectionForHighLevel) {
+            "🛡️ Bảo vệ BP (>=+$bpProtectionMinLevel): BẬT"
+        } else {
+            "🛡️ Bảo vệ BP: TẮT"
+        }
+    }
+
+    fun cycleBpProtectionOption() {
+        when {
+            !enableBpProtectionForHighLevel -> {
+                enableBpProtectionForHighLevel = true
+                bpProtectionMinLevel = 5
+            }
+            bpProtectionMinLevel <= 5 -> {
+                bpProtectionMinLevel = 8
+            }
+            else -> {
+                enableBpProtectionForHighLevel = false
+            }
+        }
+    }
 
     var fodderCountPerUpgrade: Int
         get() = prefs.getInt("fodder_count", 5).coerceIn(1, 5)
@@ -32,11 +66,6 @@ class UpgradeConfig(private val context: Context) {
     var maxFodderBp: Long
         get() = prefs.getLong("max_fodder_bp", 2_000_000L).coerceIn(100_000L, 500_000_000L)
         set(value) = prefs.edit().putLong("max_fodder_bp", value.coerceIn(100_000L, 500_000_000L)).apply()
-
-    // Giới hạn chênh lệch OVR tối đa so với thẻ đang đập (ví dụ ±10 OVR)
-    var maxOvrDelta: Int
-        get() = prefs.getInt("max_ovr_delta", 10).coerceIn(0, 20)
-        set(value) = prefs.edit().putInt("max_ovr_delta", value.coerceIn(0, 20)).apply()
 
     // Chế độ tự mua phôi: 0 = TẮT, 1 = KHI THIẾU (Mặc định), 2 = MUA LUÔN
     var autoBuyMode: Int
@@ -66,28 +95,67 @@ class UpgradeConfig(private val context: Context) {
         get() = prefs.getInt("custom_max_fodder_ovr", 0).coerceIn(0, 140)
         set(value) = prefs.edit().putInt("custom_max_fodder_ovr", value.coerceIn(0, 140)).apply()
 
+    // Cấp thẻ (+N) tối đa của thẻ được chọn làm phôi. Kết hợp với trần OVR: phôi phải thỏa CẢ HAI điều kiện
+    // (OVR không vượt trần OVR và cấp thẻ không vượt mức này). 13 = không giới hạn cấp thẻ (Mặc định).
+    var maxFodderCardLevel: Int
+        get() = prefs.getInt("max_fodder_card_level", NO_FODDER_LEVEL_LIMIT).coerceIn(1, NO_FODDER_LEVEL_LIMIT)
+        set(value) = prefs.edit().putInt("max_fodder_card_level", value.coerceIn(1, NO_FODDER_LEVEL_LIMIT)).apply()
+
+    fun isFodderLevelLimited(): Boolean = maxFodderCardLevel < NO_FODDER_LEVEL_LIMIT
+
+    fun getFodderLevelCapLabel(): String {
+        return if (isFodderLevelLimited()) "🃏 Thẻ phôi: tối đa +$maxFodderCardLevel" else "🃏 Thẻ phôi: mọi cấp"
+    }
+
+    /** Vòng lặp 1..13 (13 = mọi cấp) mỗi lần bấm nút. */
+    fun cycleFodderCardLevel() {
+        maxFodderCardLevel = if (maxFodderCardLevel >= NO_FODDER_LEVEL_LIMIT) 1 else maxFodderCardLevel + 1
+    }
+
+    // OVR tối đa khi MUA phôi ở chợ. 0 = không đặt riêng (mua theo trần phôi, có thể tự nâng trần khi chợ hết hàng).
+    // Khi đặt (50..140) thì cả bước tự nâng trần cũng không được vượt mức này.
+    var maxBuyOvr: Int
+        get() = prefs.getInt("max_buy_ovr", 0).let { if (it in MIN_BUY_OVR..MAX_BUY_OVR) it else 0 }
+        set(value) = prefs.edit().putInt("max_buy_ovr", if (value in MIN_BUY_OVR..MAX_BUY_OVR) value else 0).apply()
+
+    fun isBuyOvrLimited(): Boolean = maxBuyOvr in MIN_BUY_OVR..MAX_BUY_OVR
+
+    fun getBuyOvrCapLabel(): String =
+        if (isBuyOvrLimited()) "🛒 OVR mua: tối đa $maxBuyOvr" else "🛒 OVR mua: theo trần"
+
+    fun setBuyOvrCapFromInput(input: String): Pair<Boolean, String> {
+        val num = input.trim().toIntOrNull() ?: return Pair(false, "Vui lòng nhập số hợp lệ")
+        return when {
+            num == 0 -> {
+                maxBuyOvr = 0
+                Pair(true, "Đã bỏ giới hạn OVR riêng khi mua (mua theo trần phôi)")
+            }
+            num in MIN_BUY_OVR..MAX_BUY_OVR -> {
+                maxBuyOvr = num
+                Pair(true, "Đã đặt OVR tối đa khi mua: $num")
+            }
+            else -> Pair(false, "OVR mua phải từ $MIN_BUY_OVR đến $MAX_BUY_OVR (hoặc 0 để tắt)")
+        }
+    }
+
     fun getMaxFodderOvr(targetCardOvr: Int): Int {
         if (customMaxFodderOvr in 50..140) {
             return if (targetCardOvr >= 50) maxOf(targetCardOvr, customMaxFodderOvr) else customMaxFodderOvr
         }
-        return if (targetCardOvr >= 50) targetCardOvr + maxFodderOvrDelta else 0
+        return if (targetCardOvr >= 50) (targetCardOvr + maxFodderOvrDelta).coerceAtMost(140) else 0
     }
 
-    fun incrementCeilingByOne(currentCardOvr: Int): Int {
-        if (customMaxFodderOvr in 50..140) {
-            val currentMax = getMaxFodderOvr(currentCardOvr)
-            customMaxFodderOvr = (currentMax + 1).coerceAtMost(140)
-        } else {
-            maxFodderOvrDelta = (maxFodderOvrDelta + 1).coerceAtMost(20)
+    fun getFodderCeilingLabel(targetCardOvr: Int, sessionOverrideMaxOvr: Int = 0): String {
+        if (sessionOverrideMaxOvr in 50..140) {
+            val baseMax = getMaxFodderOvr(targetCardOvr)
+            if (sessionOverrideMaxOvr > baseMax) {
+                return "Trần: $sessionOverrideMaxOvr (tạm nâng)"
+            }
         }
-        return getMaxFodderOvr(currentCardOvr)
-    }
-
-    fun getFodderCeilingLabel(targetCardOvr: Int): String {
         return if (customMaxFodderOvr in 50..140) {
             "Trần: $customMaxFodderOvr"
         } else if (targetCardOvr >= 50) {
-            val maxOvr = targetCardOvr + maxFodderOvrDelta
+            val maxOvr = (targetCardOvr + maxFodderOvrDelta).coerceAtMost(140)
             "Trần: $maxOvr (+${maxFodderOvrDelta})"
         } else {
             "Trần: Thẻ +$maxFodderOvrDelta"
@@ -101,7 +169,7 @@ class UpgradeConfig(private val context: Context) {
             num in 0..20 -> {
                 maxFodderOvrDelta = num
                 customMaxFodderOvr = 0
-                val target = if (currentCardOvr >= 50) currentCardOvr + num else 0
+                val target = if (currentCardOvr >= 50) (currentCardOvr + num).coerceAtMost(140) else 0
                 val desc = if (target > 0) "Thẻ +$num (OVR tối đa $target)" else "Thẻ +$num"
                 Pair(true, "Đã đặt mức trần phôi: $desc")
             }
@@ -111,15 +179,6 @@ class UpgradeConfig(private val context: Context) {
             }
             else -> Pair(false, "OVR trần phải từ 50 đến 140 (hoặc 0..20 cho Thẻ +N)")
         }
-    }
-
-    // Chế độ OVR phôi mục tiêu
-    var fodderOvrPresetIndex: Int
-        get() = prefs.getInt("fodder_ovr_preset_idx", STRATEGY_5_BARS_EXACT).coerceIn(0, 8)
-        set(value) = prefs.edit().putInt("fodder_ovr_preset_idx", value.coerceIn(0, 8)).apply()
-
-    fun getFodderOvrPresetLabel(): String {
-        return getFodderCeilingLabel(0)
     }
 
     fun getMinMaxOvrForTarget(targetCardOvr: Int): Pair<Int, Int> {
@@ -144,6 +203,26 @@ class UpgradeConfig(private val context: Context) {
     var safetyStopOnUnknown: Boolean
         get() = prefs.getBoolean("safety_stop_unknown", true)
         set(value) = prefs.edit().putBoolean("safety_stop_unknown", value).apply()
+
+    private val hasDefaultTelegramConfig: Boolean
+        get() = BuildConfig.DEFAULT_TELEGRAM_BOT_TOKEN.isNotBlank() &&
+            BuildConfig.DEFAULT_TELEGRAM_CHAT_ID.isNotBlank()
+
+    var telegramEnabled: Boolean
+        get() = prefs.getBoolean("telegram_enabled", hasDefaultTelegramConfig)
+        set(value) = prefs.edit().putBoolean("telegram_enabled", value).apply()
+
+    var telegramBotToken: String
+        get() = prefs.getString("telegram_bot_token", BuildConfig.DEFAULT_TELEGRAM_BOT_TOKEN)?.trim().orEmpty()
+        set(value) = prefs.edit().putString("telegram_bot_token", value.trim()).apply()
+
+    var telegramChatId: String
+        get() = prefs.getString("telegram_chat_id", BuildConfig.DEFAULT_TELEGRAM_CHAT_ID)?.trim().orEmpty()
+        set(value) = prefs.edit().putString("telegram_chat_id", value.trim()).apply()
+
+    fun isTelegramReady(): Boolean {
+        return telegramEnabled && telegramBotToken.isNotBlank() && telegramChatId.isNotBlank()
+    }
 
     fun getRoiNormalized(): RectF {
         val left = prefs.getFloat("roi_left", 0.818f)
@@ -221,12 +300,15 @@ class UpgradeConfig(private val context: Context) {
         return PointF(p.x * w, p.y * h)
     }
 
+    fun getCloseSheetPoint(w: Int, h: Int): PointF = PointF(0.933f * w, 0.361f * h)
+
     fun saveTemplateBitmap(level: Int, bitmap: Bitmap): Boolean {
         return try {
             val file = File(templateDir, "level_$level.png")
             FileOutputStream(file).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
+            templateCache[level] = bitmap.copy(Bitmap.Config.ARGB_8888, false)
             true
         } catch (e: Exception) {
             false
@@ -234,17 +316,39 @@ class UpgradeConfig(private val context: Context) {
     }
 
     fun loadTemplateBitmap(level: Int): Bitmap? {
+        templateCache[level]?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
         val file = File(templateDir, "level_$level.png")
         if (!file.exists()) return null
-        return BitmapFactory.decodeFile(file.absolutePath)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        templateCache[level] = decoded
+        return decoded
     }
 
     fun getSavedTemplateLevels(): List<Int> {
-        return (1..12).filter { File(templateDir, "level_$it.png").exists() }
+        return (1..13).filter { File(templateDir, "level_$it.png").exists() }
     }
 
-    fun clearAllTemplates() {
+    fun seedDefaultTemplatesIfMissing() {
+        for (lvl in 1..13) {
+            if (!File(templateDir, "level_$lvl.png").exists()) {
+                runCatching {
+                    context.assets.open("default_level_$lvl.png").use { stream ->
+                        val bmp = BitmapFactory.decodeStream(stream)
+                        if (bmp != null) {
+                            saveTemplateBitmap(lvl, bmp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun resetTemplatesToDefaults() {
+        templateCache.clear()
         templateDir.listFiles()?.forEach { it.delete() }
+        seedDefaultTemplatesIfMissing()
     }
 
     companion object {
@@ -253,31 +357,19 @@ class UpgradeConfig(private val context: Context) {
         const val KEY_BOTTOM_ACTION_BTN = "bottom_action_btn"
         const val KEY_POPUP_CONFIRM = "popup_confirm"
 
+        /** Mức cấp thẻ phôi tối đa được coi là "không giới hạn" (cấp cao nhất của game). */
+        const val NO_FODDER_LEVEL_LIMIT = 13
+
+        const val MIN_BUY_OVR = 50
+        const val MAX_BUY_OVR = 140
+
+        /** Giới hạn [ovr] theo OVR tối đa khi mua [cap] (cap ngoài 50..140 = không giới hạn). */
+        fun applyBuyOvrCap(ovr: Int, cap: Int): Int =
+            if (cap in MIN_BUY_OVR..MAX_BUY_OVR) minOf(ovr, cap) else ovr
+
         const val AUTO_BUY_OFF = 0
         const val AUTO_BUY_WHEN_SHORT = 1
         const val AUTO_BUY_ALWAYS = 2
-
-        const val STRATEGY_5_BARS_EXACT = 0    // "🎯 Lọc theo OVR (OVR = Thẻ chính)"
-        const val STRATEGY_5_BARS_BALANCED = 1 // "⚖️ Lọc theo OVR (OVR ±1)"
-        const val STRATEGY_HIGH_3_BARS = 2    // "🔥 OVR cao (OVR +2..+4)"
-        const val STRATEGY_FIXED_113_115 = 3  // "🛡️ OVR 113~115"
-        const val STRATEGY_FIXED_110_112 = 4  // "🛡️ OVR 110~112"
-        const val STRATEGY_FIXED_106_108 = 5  // "🛡️ OVR 106~108"
-        const val STRATEGY_SUPER_PLUS_8 = 6   // "💎 OVR cao (+8)"
-        const val STRATEGY_DELTA_PM2 = 7      // "🛡️ OVR ±2"
-        const val STRATEGY_DELTA_PM5 = 8      // "🛡️ OVR ±5"
-
-        val FODDER_STRATEGIES = listOf(
-            STRATEGY_5_BARS_EXACT to "🎯 Lọc theo OVR (OVR = Thẻ)",
-            STRATEGY_5_BARS_BALANCED to "⚖️ Lọc theo OVR (OVR ±1)",
-            STRATEGY_HIGH_3_BARS to "🔥 OVR cao (OVR +2..+4)",
-            STRATEGY_FIXED_113_115 to "🛡️ Cố định OVR 113~115",
-            STRATEGY_FIXED_110_112 to "🛡️ Cố định OVR 110~112",
-            STRATEGY_FIXED_106_108 to "🛡️ Cố định OVR 106~108",
-            STRATEGY_SUPER_PLUS_8 to "💎 OVR cao (+8)",
-            STRATEGY_DELTA_PM2 to "🛡️ OVR ±2",
-            STRATEGY_DELTA_PM5 to "🛡️ OVR ±5"
-        )
 
         val BP_PRESETS = longArrayOf(
             500_000L,
@@ -286,12 +378,18 @@ class UpgradeConfig(private val context: Context) {
             3_000_000L,
             5_000_000L,
             10_000_000L,
+            15_000_000L,
             20_000_000L,
+            25_000_000L,
+            30_000_000L,
             50_000_000L
         )
 
-        val TARGET_LEVEL_PRESETS = intArrayOf(2, 3, 4, 5, 6, 7, 8)
-        val OVR_DELTA_PRESETS = intArrayOf(0, 2, 5, 8, 10, 12, 15)
-        val FODDER_DELTA_PRESETS = intArrayOf(0, 1, 2, 3, 4, 5)
+        /** Trần tự mua trên chợ (không dùng cho chọn phôi trong kho): max(2x giá cài đặt, 20M), chặn cứng max(giá cài đặt, 50M). */
+        fun computeHardMaxBp(desiredBp: Long): Long =
+            (minOf(maxOf(desiredBp * 2L, 20_000_000L), maxOf(desiredBp, 50_000_000L)) / 10_000L) * 10_000L
+
+        val TARGET_LEVEL_PRESETS = intArrayOf(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+        val FODDER_DELTA_PRESETS = intArrayOf(0, 1, 2, 3, 4, 5, 8, 10)
     }
 }

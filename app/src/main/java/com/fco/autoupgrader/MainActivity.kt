@@ -7,16 +7,23 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
@@ -24,11 +31,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvServiceStatus: TextView
     private lateinit var tvSavedTemplates: TextView
     private var btnOverlayToggleRef: Button? = null
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         config = UpgradeConfig(this)
         setContentView(buildMainUi())
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiScope.cancel()
     }
 
     override fun onResume() {
@@ -166,40 +179,50 @@ class MainActivity : AppCompatActivity() {
         statusCard.addView(btnToggleOverlay)
         container.addView(statusCard)
 
-        // CARD 1: CHIẾN THUẬT PHÔI OVR (Mỗi con 1 vạch exp / Lọc theo OVR / Dải OVR)
-        val strategyCard = makeCardLayout()
-        strategyCard.addView(makeSectionTitle("🎯 Chiến Thuật Chọn Phôi "))
-        val tvStrategyDesc = TextView(this).apply {
-            text = "Chọn chiến thuật để tool tự động lọc OVR trong kho hoặc mua số lượng lớn:"
+        // CARD 1: TRẦN OVR PHÔI (Đồng bộ trực tiếp với Menu Nổi)
+        val ceilingCard = makeCardLayout()
+        ceilingCard.addView(makeSectionTitle("🛡️ Trần OVR Phôi Cho Phép"))
+        val tvCeilingDesc = TextView(this).apply {
+            text = "Hiện tại: ${config.getFodderCeilingLabel(0)} (Chọn chênh lệch so với OVR thẻ đang đập, hoặc nhập OVR cố định trên Menu Nổi):"
             textSize = 13f
             setTextColor(Color.parseColor("#8B949E"))
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 14)
         }
-        strategyCard.addView(tvStrategyDesc)
+        ceilingCard.addView(tvCeilingDesc)
 
-        strategyCard.addView(
-            makeStrategyOptionGroup(
-                strategies = UpgradeConfig.FODDER_STRATEGIES,
-                selected = config.fodderOvrPresetIndex
-            ) { selectedStrategy ->
-                config.fodderOvrPresetIndex = selectedStrategy
+        val deltaOptions = UpgradeConfig.FODDER_DELTA_PRESETS.map { d ->
+            d to if (d == 0) "Bằng thẻ (+0)" else "Thẻ +$d"
+        }
+        val selectedDelta = if (config.customMaxFodderOvr in 50..140) -1 else config.maxFodderOvrDelta
+        ceilingCard.addView(
+            makeOptionChipGroup(
+                options = deltaOptions,
+                selected = selectedDelta
+            ) { delta ->
+                config.maxFodderOvrDelta = delta
+                config.customMaxFodderOvr = 0
+                tvCeilingDesc.text = "Hiện tại: ${config.getFodderCeilingLabel(0)} (Chọn chênh lệch so với OVR thẻ đang đập, hoặc nhập OVR cố định trên Menu Nổi):"
                 AutoUpgradeService.instance?.refreshUiFromConfig()
                 Toast.makeText(
                     this,
-                    "Đã chọn: ${config.getFodderOvrPresetLabel()}",
+                    "Đã đặt ${config.getFodderCeilingLabel(0)}",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         )
-        container.addView(strategyCard)
+        container.addView(ceilingCard)
 
         // CARD 2: CÁC BỘ LỌC BẢO VỆ & MỤC TIÊU (Dạng nút bấm / Chip tích chọn)
         val filterCard = makeCardLayout()
         filterCard.addView(makeSectionTitle("🛡️ Cài Đặt Giới Hạn & Đích Dừng (Bấm để tích chọn)"))
 
         // 1. Giới hạn Giá BP tối đa
+        fun formatMaxBpLabel(bp: Long): String {
+            val hardCap = UpgradeConfig.computeHardMaxBp(bp)
+            return "💰 Giá phôi: <= ${FodderSafetyScanner.formatBpShort(bp)} (Trần tự mua: <= ${FodderSafetyScanner.formatBpShort(hardCap)})"
+        }
         val tvMaxBpLabel = TextView(this).apply {
-            text = "💰 Giá BP tối đa mỗi thẻ phôi: <= ${FodderSafetyScanner.formatBpShort(config.maxFodderBp)}"
+            text = formatMaxBpLabel(config.maxFodderBp)
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F0883E"))
@@ -216,12 +239,12 @@ class MainActivity : AppCompatActivity() {
                 selected = config.maxFodderBp
             ) { selectedBp ->
                 config.maxFodderBp = selectedBp
-                tvMaxBpLabel.text = "💰 Giá BP tối đa mỗi thẻ phôi: <= ${FodderSafetyScanner.formatBpShort(selectedBp)}"
+                tvMaxBpLabel.text = formatMaxBpLabel(selectedBp)
                 AutoUpgradeService.instance?.refreshUiFromConfig()
             }
         )
 
-        // 2. Cấp thẻ đích dừng (+2..+8)
+        // 2. Cấp thẻ đích dừng (+2..+13)
         val tvTargetLabel = TextView(this).apply {
             text = "🎯 Đích dừng: +${config.targetLevel} (Tự dừng ngay khi nâng thành công)"
             textSize = 14f
@@ -284,20 +307,230 @@ class MainActivity : AppCompatActivity() {
         }
         filterCard.addView(cbFullGauge)
 
-        val cbSafety = CheckBox(this).apply {
-            text = "🛡️ Tự dừng an toàn nếu không thấy ô Cấp thẻ hoặc hết phôi hợp lệ"
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isChecked = config.safetyStopOnUnknown
-            setPadding(8, 8, 8, 12)
-            setOnCheckedChangeListener { _, checked ->
-                config.safetyStopOnUnknown = checked
-            }
+        val tvBpProtLabel = TextView(this).apply {
+            val statusStr = if (config.enableBpProtectionForHighLevel) "Từ +${config.bpProtectionMinLevel}" else "TẮT"
+            text = "🛡️ Bảo vệ cấp độ bằng BP (100%): $statusStr"
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#3FB950"))
+            setPadding(0, 14, 0, 8)
         }
-        filterCard.addView(cbSafety)
+        filterCard.addView(tvBpProtLabel)
+
+        val bpProtOptions = listOf(
+            5 to "Từ +5",
+            6 to "Từ +6",
+            7 to "Từ +7",
+            8 to "Từ +8",
+            0 to "Tắt"
+        )
+        val selectedBpProt = if (config.enableBpProtectionForHighLevel) config.bpProtectionMinLevel else 0
+        filterCard.addView(
+            makeOptionChipGroup(
+                options = bpProtOptions,
+                selected = selectedBpProt
+            ) { minLvl ->
+                if (minLvl == 0) {
+                    config.enableBpProtectionForHighLevel = false
+                    tvBpProtLabel.text = "🛡️ Bảo vệ cấp độ bằng BP (100%): TẮT"
+                } else {
+                    config.enableBpProtectionForHighLevel = true
+                    config.bpProtectionMinLevel = minLvl
+                    tvBpProtLabel.text = "🛡️ Bảo vệ cấp độ bằng BP (100%): Từ +$minLvl"
+                }
+                AutoUpgradeService.instance?.refreshUiFromConfig()
+            }
+        )
         container.addView(filterCard)
 
-        // CARD 3: TEMPLATES & OCR
+        // CARD 3: THÔNG BÁO TELEGRAM
+        val telegramCard = makeCardLayout()
+        telegramCard.addView(makeSectionTitle("✈️ Thông Báo Telegram"))
+
+        val cbTelegram = CheckBox(this).apply {
+            text = "Báo Telegram khi nâng cấp thành công & chi phí mỗi 10 lần thất bại"
+            textSize = 13.5f
+            setTextColor(Color.parseColor("#58A6FF"))
+            isChecked = config.telegramEnabled
+            setPadding(8, 6, 8, 12)
+            setOnCheckedChangeListener { _, checked ->
+                config.telegramEnabled = checked
+            }
+        }
+        telegramCard.addView(cbTelegram)
+
+        val tvTokenLabel = TextView(this).apply {
+            text = "Bot Token (từ @BotFather):"
+            textSize = 13f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            setPadding(0, 4, 0, 6)
+        }
+        telegramCard.addView(tvTokenLabel)
+
+        val etBotToken = makeStyledInput(
+            hintText = "123456789:ABCdefGHIjklMNOpqrs...",
+            initialText = config.telegramBotToken
+        )
+        telegramCard.addView(etBotToken)
+
+        val tvChatIdLabel = TextView(this).apply {
+            text = "Chat ID (tài khoản hoặc nhóm nhận tin):"
+            textSize = 13f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            setPadding(0, 14, 0, 6)
+        }
+        telegramCard.addView(tvChatIdLabel)
+
+        val etChatId = makeStyledInput(
+            hintText = "VD: 123456789 hoặc bấm Tự lấy Chat ID",
+            initialText = config.telegramChatId
+        )
+        telegramCard.addView(etChatId)
+
+        val tvTelegramStatus = TextView(this).apply {
+            text = if (config.isTelegramReady()) {
+                "✅ Đã cấu hình sẵn sàng gửi về Chat ID: ${config.telegramChatId}"
+            } else {
+                "Mẹo: Dán Bot Token, mở Telegram nhắn /start cho bot rồi bấm \"Tự lấy Chat ID\"."
+            }
+            textSize = 12.5f
+            setTextColor(
+                Color.parseColor(if (config.isTelegramReady()) "#3FB950" else "#8B949E")
+            )
+            setPadding(0, 12, 0, 14)
+        }
+        telegramCard.addView(tvTelegramStatus)
+
+        val telegramBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val btnAutoChatId = Button(this).apply {
+            text = "🔍 Tự lấy Chat ID"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(16, 18, 16, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                marginEnd = 12
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#1F6FEB"))
+            }
+            setOnClickListener {
+                val token = etBotToken.text.toString().trim()
+                config.telegramBotToken = token
+                tvTelegramStatus.text = "⏳ Đang dò Chat ID từ bot..."
+                tvTelegramStatus.setTextColor(Color.parseColor("#D29922"))
+                isEnabled = false
+                uiScope.launch {
+                    val (info, msg) = TelegramNotifier.fetchLatestChatId(token)
+                    isEnabled = true
+                    if (info != null) {
+                        etChatId.setText(info.chatId)
+                        config.telegramChatId = info.chatId
+                        config.telegramEnabled = true
+                        cbTelegram.isChecked = true
+                        tvTelegramStatus.text = "✅ $msg"
+                        tvTelegramStatus.setTextColor(Color.parseColor("#3FB950"))
+                    } else {
+                        tvTelegramStatus.text = "⚠️ $msg"
+                        tvTelegramStatus.setTextColor(Color.parseColor("#F85149"))
+                    }
+                }
+            }
+        }
+        telegramBtnRow.addView(btnAutoChatId)
+
+        val btnSaveAndTest = Button(this).apply {
+            text = "💾 Lưu & Gửi thử"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(16, 18, 16, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#238636"))
+            }
+            setOnClickListener {
+                val token = etBotToken.text.toString().trim()
+                val chatId = etChatId.text.toString().trim()
+                config.telegramBotToken = token
+                config.telegramChatId = chatId
+                if (token.isNotEmpty() && chatId.isNotEmpty()) {
+                    config.telegramEnabled = true
+                    cbTelegram.isChecked = true
+                }
+                tvTelegramStatus.text = "⏳ Đang gửi tin nhắn thử tới Telegram..."
+                tvTelegramStatus.setTextColor(Color.parseColor("#D29922"))
+                isEnabled = false
+                uiScope.launch {
+                    val testText = "✅ Kết nối FCO Auto Đập Thẻ thành công!\n" +
+                        "Bot sẽ tự động báo về đây mỗi khi nâng cấp thẻ thành công.\n" +
+                        "🕒 ${TelegramNotifier.formatCurrentTime()}"
+                    val res = TelegramNotifier.sendMessage(token, chatId, testText)
+                    isEnabled = true
+                    if (res.success) {
+                        tvTelegramStatus.text = "✅ ${res.message}"
+                        tvTelegramStatus.setTextColor(Color.parseColor("#3FB950"))
+                        Toast.makeText(this@MainActivity, "Đã lưu & gửi thử Telegram thành công!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        tvTelegramStatus.text = "❌ ${res.message}"
+                        tvTelegramStatus.setTextColor(Color.parseColor("#F85149"))
+                    }
+                }
+            }
+        }
+        telegramBtnRow.addView(btnSaveAndTest)
+        telegramCard.addView(telegramBtnRow)
+
+        val btnResetCostStats = Button(this).apply {
+            text = "🔄 Reset bộ đếm chi phí & lần đập"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(16, 18, 16, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 14
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = 16f
+                setColor(Color.parseColor("#30363D"))
+            }
+            setOnClickListener {
+                SharedPrefsCostTrackerStore(this@MainActivity).clear()
+                AutoUpgradeService.instance?.resetCostTracker()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Đã reset bộ đếm chi phí & số lần nâng cấp về 0.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        telegramCard.addView(btnResetCostStats)
+        container.addView(telegramCard)
+
+        // CARD 4: TEMPLATES & OCR
         val tplCard = makeCardLayout()
         tplCard.addView(makeSectionTitle("📸 Bộ Nhận Diện Cấp Thẻ (OCR + Mẫu Ảnh)"))
 
@@ -308,8 +541,8 @@ class MainActivity : AppCompatActivity() {
         }
         tplCard.addView(tvSavedTemplates)
 
-        val btnClearTpl = Button(this).apply {
-            text = "🗑️ Xóa các mẫu ảnh đã lưu"
+        val btnResetTpl = Button(this).apply {
+            text = "♻️ Khôi phục mẫu ảnh mặc định (+1..+13)"
             isAllCaps = false
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
@@ -317,78 +550,16 @@ class MainActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#6E7681"))
             }
             setOnClickListener {
-                config.clearAllTemplates()
+                config.resetTemplatesToDefaults()
                 refreshServiceState()
-                Toast.makeText(this@MainActivity, "Đã xóa toàn bộ mẫu ảnh!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Đã khôi phục bộ mẫu ảnh chuẩn +1..+13!", Toast.LENGTH_SHORT).show()
             }
         }
-        tplCard.addView(btnClearTpl)
+        tplCard.addView(btnResetTpl)
         container.addView(tplCard)
 
         scroll.addView(container)
         return scroll
-    }
-
-    private fun makeStrategyOptionGroup(
-        strategies: List<Pair<Int, String>>,
-        selected: Int,
-        onSelected: (Int) -> Unit
-    ): View {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val rows = mutableListOf<LinearLayout>()
-
-        fun updateSelected(currentIdx: Int) {
-            for ((idx, opt) in strategies.withIndex()) {
-                val card = rows.getOrNull(idx) ?: continue
-                val isSel = opt.first == currentIdx
-                val tvText = card.getChildAt(0) as? TextView
-                val tvCheck = card.getChildAt(1) as? TextView
-                tvText?.setTextColor(if (isSel) Color.WHITE else Color.parseColor("#8B949E"))
-                tvText?.setTypeface(tvText.typeface, if (isSel) Typeface.BOLD else Typeface.NORMAL)
-                tvCheck?.text = if (isSel) "🟢 Đang chọn" else "⚪ Chọn"
-                tvCheck?.setTextColor(if (isSel) Color.parseColor("#3FB950") else Color.parseColor("#6E7681"))
-                card.background = GradientDrawable().apply {
-                    cornerRadius = 18f
-                    setColor(if (isSel) Color.parseColor("#1B293E") else Color.parseColor("#161B22"))
-                    setStroke(if (isSel) 3 else 1, if (isSel) Color.parseColor("#388BFD") else Color.parseColor("#30363D"))
-                }
-            }
-        }
-
-        for (opt in strategies) {
-            val itemRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(28, 22, 28, 22)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = 10
-                }
-                val tv = TextView(this@MainActivity).apply {
-                    text = opt.second
-                    textSize = 13.5f
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val check = TextView(this@MainActivity).apply {
-                    textSize = 12f
-                    setTypeface(typeface, Typeface.BOLD)
-                }
-                addView(tv)
-                addView(check)
-                setOnClickListener {
-                    onSelected(opt.first)
-                    updateSelected(opt.first)
-                }
-            }
-            rows.add(itemRow)
-            container.addView(itemRow)
-        }
-        updateSelected(selected)
-        return container
     }
 
     private fun <T> makeOptionChipGroup(
@@ -461,6 +632,28 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply {
                 cornerRadius = 24f
                 setColor(Color.parseColor("#161B22"))
+                setStroke(2, Color.parseColor("#30363D"))
+            }
+        }
+    }
+
+    private fun makeStyledInput(hintText: String, initialText: String): EditText {
+        return EditText(this).apply {
+            setText(initialText)
+            hint = hintText
+            textSize = 13.5f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6E7681"))
+            setPadding(24, 20, 24, 20)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            background = GradientDrawable().apply {
+                cornerRadius = 14f
+                setColor(Color.parseColor("#0D1117"))
                 setStroke(2, Color.parseColor("#30363D"))
             }
         }

@@ -44,3 +44,7 @@ Thumbs.db
 !app/src/androidTest/assets/*.png
 window_dump.xml
 video_frames/
+
+# Ảnh/khung hình debug chụp từ thiết bị ở thư mục gốc
+/*.png
+/video_frames/
